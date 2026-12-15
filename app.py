@@ -34,7 +34,7 @@ from modmaster import chars, config, effective, keybinds, pipeline, scanner
 from modmaster.models import ImportResult
 
 APP_TITLE = "ModMaster · 原神 Mod 智能修复大师"
-VERSION = "1.1.6"
+VERSION = "1.1.7"
 
 # ---- 配色 ----
 BG = "#0d1117"
@@ -2028,7 +2028,7 @@ class ModMasterApp:
             ("body", "5. 多版本包（同一 Mod 的多个版本，如 v1 / v2 / v3 / v4 - manual）：导入时自动合并成一个文件夹，只启用默认版本（优先 manual / 手动）；选中后点「🔀 切换版本」选择要启用的版本即可（只停用其它版本，不删除文件），切回游戏按 F10 重载。\n\n"),
             ("body", "6. 游戏内切换按键：支持按键切换形态 / 样式的 Mod 选中后点「⌨ 按键说明」，列出每个按键的功能（读取 INI 的 [Key...] 配置），例如「→ / ← 切换形态：Tartaglia → TartagliaDelusion → …」「5 切换 Shader 常亮」「Q 触发爆发」；详情区也会显示当前启用版本的按键。多版本包在「🔀 切换版本」弹窗里每个版本下方也会标出该版本的按键（不同版本按键可能不同）。\n\n"),
             ("info", "二、它会自动做什么\n"),
-            ("body", "· 哈希修复：把旧版本哈希映射到 7.2（4.1/4.3/4.4-4.7/5.4/7.2 映射表；4.1 角色还会重映射 blend 顶点组）。\n"
+            ("body", "· 哈希修复：把旧版本哈希映射到 7.2（4.1/4.3/4.4-4.7/5.4/7.2 映射表；4.1 角色还会重映射 blend 顶点组——合并包 / 多版本子目录里的 *blend*.buf 也会递归查找一起处理，避免 4.1 老 Mod 人物撕裂）。\n"
                      "· 撕裂修复：补全/修正 VertexLimitRaise 的 override_vertex_count、override_byte_stride；检查 Position/Blend/Texcoord/IB 资源缺失与 stride 异常。\n"
                      "· INI 智能编辑：识别同一 Mod 里多个活动 INI 覆盖同一模型 hash 的冲突（保留主 INI、其余改名 DISABLED 并备份）；检测旧槽位/旧 AGMG 写法；重复 section 等。\n"
                      "· 防变绿 / ORFix：把旧版贴图绑定规范化到 7.2 约定（ps-t0=NormalMap、ps-t1=Diffuse、ps-t2=LightMap），补 `run = CommandList\\global\\ORFix\\ORFix`；多形态包（if / else 多分支）逐分支补全、并清理多余的总调用；ORFix 材质修复；缺少法线时生成平法线。\n\n"),
@@ -2039,6 +2039,7 @@ class ModMasterApp:
                      "· 每次修复/导入都会写 Markdown 报告到 reports\\ 目录。\n\n"),
             ("info", "四、为什么还会有人物撕裂 / 变绿？\n"),
             ("body", "· 撕裂：极旧模型（哈希已不在映射表里、顶点数/IB 结构已不兼容 7.2）；报告会标 ⚠️ 需注意项；可回滚后换 7.2 版 mod。\n"
+                     "· 4.1 时代老 Mod 的顶点组编号与 7.2 不同，必须把 Blend 缓冲按角色表重映射（如宁光 Ningguang Base、安柏 Amber Global 等）；合并包（merged.ini 在包根、Blend 在版本子目录里）旧版只在 INI 同目录找 blend 会漏掉——v1.1.7 起递归整包查找并重映射，报告会写「已重映射 4.1 顶点组（角色名）：N 个 blend 文件」。\n"
                      "· 同一 Mod 的多个版本（v1 / v2 / v3 / v4）被同时启用：它们覆盖相同的模型哈希、互相覆盖绘制，游戏内表现为撕裂 / 错乱——只启用一个版本即可（多版本包导入时已自动合并为一个文件夹并只启用默认版本；已分开成多个文件夹的可选中后逐个用「⏸ 禁用」只留一个，或用「🔀 切换版本」）。\n"
                      "· 变绿：贴图槽位/法线/ORFix 未生效或游戏未重载；确认已 F10，且 mod 内没有残留的旧 ShaderRegex/AGMG 着色器覆盖（见报告警告）。\n"
                      "· 多个 mod 抢同一个角色：列表里同角色启用多份时会标「⚠同角色」，可到「🧬 角色查重」页签一键禁用或删除多余的那份（一个角色只保留一份）；导入同角色 Mod 时也会弹窗让你选择：禁用旧版并导入新版（不删除，可随时切回）/ 删除旧版 / 暂不导入 / 仍然导入。\n\n"),
