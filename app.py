@@ -30,11 +30,11 @@ except Exception:
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from modmaster import chars, config, effective, pipeline, scanner
+from modmaster import chars, config, effective, keybinds, pipeline, scanner
 from modmaster.models import ImportResult
 
 APP_TITLE = "ModMaster · 原神 Mod 智能修复大师"
-VERSION = "1.1.4"
+VERSION = "1.1.5"
 
 # ---- 配色 ----
 BG = "#0d1117"
@@ -373,6 +373,8 @@ class ModMasterApp:
         self.btn_toggle.pack(side="left", padx=(0, 6))
         self.btn_variant = self._btn(act, "🔀 切换版本", self.on_switch_variant, kind="secondary", pady=6)
         self.btn_variant.pack(side="left", padx=(0, 6))
+        self.btn_keys = self._btn(act, "⌨ 按键说明", self.on_show_keys, kind="secondary", pady=6)
+        self.btn_keys.pack(side="left", padx=(0, 6))
         self.btn_undo = self._btn(act, "↩ 回滚 / 撤销导入", self.on_rollback_selected, kind="secondary", pady=6)
         self.btn_undo.pack(side="left", padx=(0, 6))
         self.btn_ini_sel = self._btn(act, "📝 INI 编辑", self.on_open_ini_editor, kind="secondary", pady=6)
@@ -541,7 +543,8 @@ class ModMasterApp:
             ("④ 进入游戏", "修复后切回游戏按 F10 重载；或用右上角「F10 重载」/「启动游戏」。个别仍异常的旧模型可回滚后按报告排查。"),
             ("⑤ 报告与回滚 / 删除", "每次修复/导入都会生成 Markdown 报告（reports 目录）和专属备份（backups 目录），可一键还原；不用的 Mod 在列表选中后点「🗑 删除」（或按 Delete 键）移入 Mods\\_backups\\deleted_<名字>_<时间>\\，文件保留可手动恢复。"),
             ("⑥ 角色查重与生效检测", "「🧬 角色查重」列出同角色 / 同模型重复的 Mod，冲突组会标 ⚠，可选中想用的那份点「🔁 切换到此」一键切换（旧 Mod 只禁用不删除，可随时切回），也可禁用或删除多余的那份（删除只是移入 Mods\\_backups，可恢复）；「✅ 生效检测」读取游戏日志 d3d11_log.txt，告诉你每个 Mod 是否真的被加载生效、还是需要重启验证。"),
-            ("⑦ 多版本包（一个文件夹多个版本）", "同一个 Mod 的多个版本（如「ImmersiveTartaglia (v1) / (v2) / (v3) / (v4 - manual)」）导入时会自动合并为一个文件夹，各版本放进子文件夹，只启用其中一个（默认优先启用带 manual / 手动 的版本），不会同时启用导致游戏内撕裂；选中它点「🔀 切换版本」可随时换一版（只停用其它版本，不删除文件）；如果该版本本身支持游戏内按键切换形态，启用它后进游戏按键即可。"),
+            ("⑦ 多版本包（一个文件夹多个版本）", "同一个 Mod 的多个版本（如「ImmersiveTartaglia (v1) / (v2) / (v3) / (v4 - manual)」）导入时会自动合并为一个文件夹，各版本放进子文件夹，只启用其中一个（默认优先启用带 manual / 手动 的版本），不会同时启用导致游戏内撕裂；选中它点「🔀 切换版本」可随时换一版（只停用其它版本，不删除文件；弹窗里每个版本下方会列出它的游戏内按键）；如果该版本本身支持游戏内按键切换形态，启用它后进游戏按键即可。"),
+            ("⑧ 游戏内按键说明", "支持在游戏里按键切换形态 / 样式的 Mod，选中它后点「⌨ 按键说明」，可以看到切换按键和每个按键的功能（比如「→ / ← 切换形态：Tartaglia → …」「5 切换 Shader 常亮」「Q 触发爆发」）；详情区也会直接列出当前启用版本的按键。"),
         ]
         for title, body in steps:
             t.insert("end", title + "\n", "info")
@@ -607,6 +610,19 @@ class ModMasterApp:
             vtxt = "  /  ".join(f"{v['name']}{'（● 启用）' if v.get('enabled') else '（禁用）'}" for v in vs)
             body.append(f"版本（多版本包，共 {len(vs)} 个）：{vtxt}")
             body.append(f"当前启用版本：{active_v or '无（全部禁用）'} · 同一时间只启用一个版本；换一版用下方「🔀 切换版本」")
+        try:
+            keys = keybinds.scan_mod(m["path"])
+        except Exception:
+            keys = []
+        if keys:
+            body.append("")
+            if vs:
+                body.append("⌨ 游戏内按键（对当前启用版本生效，切回游戏后直接按键即可）：")
+            else:
+                body.append("⌨ 游戏内按键（切回游戏后直接按键即可）：")
+            for e in keys:
+                cond = f"（{e['condition_text']}）" if e.get("condition_text") else ""
+                body.append(f"   【{e['key_text']}】  {e['text']}{cond}")
         t = self.detail_text
         t.configure(state="normal")
         t.delete("1.0", "end")
@@ -618,6 +634,7 @@ class ModMasterApp:
         t.insert("end", "· 「回滚 / 撤销导入」：修复过的 Mod 还原到修复前；导入的 Mod 则撤销导入（移入 Mods\\_backups，可恢复旧版本）\n", "body")
         t.insert("end", "· 「INI 编辑」：可视化修改该 Mod 的 INI，保存前自动备份\n", "body")
         t.insert("end", "· 「🔀 切换版本」：多版本包（一个文件夹内含多个版本）专用——启用所选的版本、禁用其余版本（不删除文件；只对多版本包可用）\n", "body")
+        t.insert("end", "· 「⌨ 按键说明」：查看该 Mod 在游戏内的切换按键与功能（读取 INI 的 [Key...] 配置；支持游戏内按键切换形态的 Mod 才有）\n", "body")
         t.insert("end", "· 「🗑 删除」：不用的 Mod 整个移入 Mods\\_backups\\deleted_<名字>_<时间>\\（文件保留可手动恢复）；也可选中后按 Delete 键\n", "body")
         t.configure(state="disabled")
 
@@ -690,6 +707,7 @@ class ModMasterApp:
         m = self.mods_by_name.get(name)
         self._update_toggle_btn()
         self._update_variant_btn()
+        self._update_key_btn()
         if name in self.last_results:
             raw = self.last_results[name]
             self._render_actions(raw.get("actions", []), header=f"上次修复结果 · {name}",
@@ -719,6 +737,20 @@ class ModMasterApp:
                 has = False
         try:
             self.btn_variant.configure(state="normal" if has else "disabled")
+        except Exception:
+            pass
+
+    def _update_key_btn(self) -> None:
+        """有游戏内 [Key...] 按键配置的 Mod 才启用「⌨ 按键说明」按钮。"""
+        m = self.mods_by_name.get(self.selected or "")
+        has = False
+        if m:
+            try:
+                has = bool(keybinds.scan_mod(m["path"]))
+            except Exception:
+                has = False
+        try:
+            self.btn_keys.configure(state="normal" if has else "disabled")
         except Exception:
             pass
 
@@ -1256,6 +1288,87 @@ class ModMasterApp:
             self.scan_cache.pop(o, None)
         self.refresh_mods(select=name)
 
+    def on_show_keys(self) -> None:
+        """查看该 Mod 在游戏内的切换按键与功能（读取启用 INI 的 [Key...] 节，只读）。"""
+        name = self._require_selected()
+        if not name or self.busy:
+            return
+        m = self.mods_by_name[name]
+        try:
+            entries = keybinds.scan_mod(m["path"])
+        except Exception:
+            entries = []
+        try:
+            vs = pipeline.list_variants(m["path"], stats=False)
+        except Exception:
+            vs = []
+        dlg = tk.Toplevel(self.root)
+        dlg.title("游戏内切换按键")
+        dlg.configure(bg=BG)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        w = 760
+        n = max(1, len(entries))
+        extra = 0
+        for e in entries:
+            tg = next((t for t in e.get("targets", []) if t["var"] == e["var"]), None)
+            if tg and tg.get("labels") and tg["labels"] != ["关", "开"]:
+                extra += 24
+        h = min(820, 236 + 70 * n + extra + (34 if (vs and entries) else 0))
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        dlg.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+        dlg.resizable(False, False)
+        tk.Label(dlg, text="⌨  游戏内切换按键", bg=BG, fg=TEXT, font=(FONT, 14, "bold")).pack(pady=(16, 4))
+        tk.Label(dlg, text=f"Mod：{name}", bg=BG, fg=TEXT, font=self.f_body).pack(anchor="w", padx=30)
+        tk.Label(dlg,
+                 text="下面这些按键在游戏窗口里生效（读取自 Mod 的 INI [Key...] 配置）：切到该角色后按键即可切换，屏幕会即时变化。",
+                 bg=BG, fg=MUTED, font=self.f_small, justify="left", wraplength=w - 60).pack(anchor="w", padx=30, pady=(4, 8))
+        if vs and entries:
+            cur = next((v["name"] for v in vs if v.get("enabled")), "")
+            if cur:
+                tk.Label(dlg,
+                         text=f"当前启用版本：{cur} · 多版本包不同版本的按键可能不同，这里显示的是当前启用版本的按键",
+                         bg=BG, fg=YELLOW_T, font=self.f_small, justify="left", wraplength=w - 60).pack(anchor="w", padx=30, pady=(0, 8))
+        if not entries:
+            box = tk.Frame(dlg, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+            box.pack(fill="x", padx=30, pady=(0, 10))
+            tk.Label(box,
+                     text="这个 Mod 当前启用的 INI 里没有 [Key...] 按键配置。\n"
+                          "（有些 Mod 由技能 / 形态自动切换，不需要按键；也可能是写在了其它 INI 或插件里。）",
+                     bg=CARD, fg=MUTED, font=self.f_body, justify="left").pack(anchor="w", padx=14, pady=14)
+        else:
+            box = tk.Frame(dlg, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+            box.pack(fill="x", padx=30, pady=(0, 10))
+            for ei, e in enumerate(entries):
+                row = tk.Frame(box, bg=CARD)
+                row.pack(fill="x", padx=12, pady=(10 if ei == 0 else 8, 0))
+                tk.Label(row, text=f" {e['key_text']} ", bg=CARD2, fg=ACCENT,
+                         font=(FONT, 12, "bold"), padx=6, pady=2).pack(side="left", anchor="n")
+                tk.Label(row, text=e["text"], bg=CARD, fg=TEXT, font=(FONT, 11, "bold"),
+                         anchor="w", justify="left", wraplength=w - 180).pack(side="left", padx=(10, 0))
+                details = [f"类型：{e['type_text'] or '—'}", f"变量：{e['var']}"]
+                tgt = next((t for t in e.get("targets", []) if t["var"] == e["var"]), None)
+                if e.get("condition_text"):
+                    details.append(f"仅当：{e['condition_text']}")
+                details.append(f"来源：{e['source']}")
+                tk.Label(box, text="        " + "   ·   ".join(details), bg=CARD, fg=MUTED,
+                         font=self.f_small, anchor="w", justify="left", wraplength=w - 90).pack(fill="x", padx=12, pady=(0, 2))
+                if tgt and tgt.get("labels") and tgt["labels"] != ["关", "开"]:
+                    vtxt = " · ".join(f"{v} = {lb}" for v, lb in zip(tgt["values"], tgt["labels"]))
+                    tk.Label(box, text="        取值：" + vtxt, bg=CARD, fg=MUTED,
+                             font=self.f_small, anchor="w", justify="left", wraplength=w - 90).pack(fill="x", padx=12, pady=(0, 2))
+            tk.Label(box, text="", bg=CARD).pack(pady=2)
+        tk.Label(dlg,
+                 text="说明：按键只对该角色生效（条件含“该角色出战时”的，需正在使用该角色）；按键切换即时生效，不需要按 F10。",
+                 bg=BG, fg=MUTED, font=self.f_small, justify="left", wraplength=w - 60).pack(anchor="w", padx=30, pady=(0, 6))
+        def close():
+            dlg.destroy()
+        box2 = tk.Frame(dlg, bg=BG)
+        box2.pack(fill="x", padx=30, pady=(0, 12))
+        self._btn(box2, "关闭", close, kind="ghost", pady=7, track=False).pack(fill="x")
+        dlg.protocol("WM_DELETE_WINDOW", close)
+        self.root.wait_window(dlg)
+
     def on_switch_variant(self) -> None:
         """多版本包：弹窗选一个版本启用，其余版本禁用（不删除任何文件）。"""
         name = self._require_selected()
@@ -1276,8 +1389,8 @@ class ModMasterApp:
         dlg.configure(bg=BG)
         dlg.transient(self.root)
         dlg.grab_set()
-        w = 620
-        h = min(720, 330 + 40 * len(vs))
+        w = 660
+        h = min(840, 268 + 66 * len(vs))
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         dlg.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
         dlg.resizable(False, False)
@@ -1287,14 +1400,18 @@ class ModMasterApp:
                  font=self.f_body).pack(anchor="w", padx=30)
         tk.Label(dlg,
                  text="同一时间只启用一个版本：多个版本同时启用会互相覆盖，游戏里会撕裂 / 错乱。\n"
-                      "切换只停用其它版本、不删除任何文件；如果该版本本身支持游戏内按键切换形态，启用它后进游戏按键即可。",
-                 bg=BG, fg=MUTED, font=self.f_small, justify="left").pack(anchor="w", padx=30, pady=(4, 8))
+                      "切换只停用其它版本、不删除任何文件；每个版本下方的「按键」是该版本在游戏内的切换按键，"
+                      "如果它本身支持游戏内按键切换形态，启用后进游戏按键即可（也可点主界面「⌨ 按键说明」看详细功能）。",
+                 bg=BG, fg=MUTED, font=self.f_small, justify="left",
+                 wraplength=w - 60).pack(anchor="w", padx=30, pady=(4, 8))
         box = tk.Frame(dlg, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         box.pack(fill="x", padx=30, pady=(0, 8))
         var = tk.StringVar(value=cur or vs[0]["name"])
         for v in vs:
-            row = tk.Frame(box, bg=CARD)
-            row.pack(fill="x", padx=10, pady=4)
+            item = tk.Frame(box, bg=CARD)
+            item.pack(fill="x", padx=10, pady=4)
+            row = tk.Frame(item, bg=CARD)
+            row.pack(fill="x")
             tk.Radiobutton(row, variable=var, value=v["name"], bg=CARD, fg=TEXT,
                            activebackground=CARD, activeforeground=TEXT, selectcolor=CARD2,
                            highlightthickness=0, bd=0, cursor="hand2").pack(side="left")
@@ -1303,6 +1420,16 @@ class ModMasterApp:
                      bg=CARD, fg=TEXT, font=self.f_body, anchor="w").pack(side="left", padx=(2, 0))
             if v["name"] == cur:
                 tk.Label(row, text="（当前）", bg=CARD, fg=GREEN_T, font=self.f_small).pack(side="left", padx=(6, 0))
+            try:
+                ksum = keybinds.variant_summary(Path(v["path"]))
+            except Exception:
+                ksum = ""
+            if ksum:
+                tk.Label(item, text="       按键：" + ksum, bg=CARD, fg=MUTED, font=self.f_small,
+                         anchor="w", justify="left", wraplength=w - 110).pack(fill="x")
+            else:
+                tk.Label(item, text="       按键：无（这个版本没有游戏内按键切换）", bg=CARD, fg=MUTED,
+                         font=self.f_small, anchor="w").pack(fill="x")
         result: dict = {"v": None}
         def choose(val):
             result["v"] = val
@@ -1899,6 +2026,7 @@ class ModMasterApp:
                      "3. 切回游戏按 F10 重载（或点右上角「🔄 F10 重载」）；首次启动点「🚀 启动游戏」。\n"
                      "4. 不用的 Mod：在列表选中后点「🗑 删除」（或按 Delete 键）→ 确认 → 整个 Mod 移入 Mods\\_backups\\deleted_<名字>_<时间>\\，想恢复手动移回即可。\n\n"),
             ("body", "5. 多版本包（同一 Mod 的多个版本，如 v1 / v2 / v3 / v4 - manual）：导入时自动合并成一个文件夹，只启用默认版本（优先 manual / 手动）；选中后点「🔀 切换版本」选择要启用的版本即可（只停用其它版本，不删除文件），切回游戏按 F10 重载。\n\n"),
+            ("body", "6. 游戏内切换按键：支持按键切换形态 / 样式的 Mod 选中后点「⌨ 按键说明」，列出每个按键的功能（读取 INI 的 [Key...] 配置），例如「→ / ← 切换形态：Tartaglia → TartagliaDelusion → …」「5 切换 Shader 常亮」「Q 触发爆发」；详情区也会显示当前启用版本的按键。多版本包在「🔀 切换版本」弹窗里每个版本下方也会标出该版本的按键（不同版本按键可能不同）。\n\n"),
             ("info", "二、它会自动做什么\n"),
             ("body", "· 哈希修复：把旧版本哈希映射到 7.2（4.1/4.3/4.4-4.7/5.4/7.2 映射表；4.1 角色还会重映射 blend 顶点组）。\n"
                      "· 撕裂修复：补全/修正 VertexLimitRaise 的 override_vertex_count、override_byte_stride；检查 Position/Blend/Texcoord/IB 资源缺失与 stride 异常。\n"
@@ -1926,6 +2054,7 @@ class ModMasterApp:
             ("body", "· 7z/rar：本机未装 7-Zip/WinRAR 时，请把压缩包转成 zip 或解压后拖入文件夹。\n"
                      "· 禁用/启用：选中 Mod 点「⏸ 禁用 / ▶ 启用」，禁用只是给活动 INI 加 DISABLED 前缀并记录清单，可一键恢复。\n"
                      "· 切换版本（🔀）：多版本包专用——弹窗里选一个版本启用，其余版本禁用（不删除文件）；只有多版本包（一个文件夹内含多个版本子目录）时按钮可用。\n"
+                     "· 按键说明（⌨）：读取 Mod 的 [Key...] 节，列出游戏内切换按键和功能（按键、循环/开关类型、作用变量与取值、生效条件）；只有带游戏内按键的 Mod 按钮才可用；修改版本后按键以当前启用版本的 INI 为准。\n"
                      "· 删除 Mod：主列表选中 →「🗑 删除」或 Delete 键（移入 Mods\\_backups 回收站，不真删；也可在「🧬 角色查重」里删除所选）。\n"
                      "· INI 编辑器：选中 Mod →「📝 INI 编辑」，保存前自动备份，可恢复最近备份。\n"),
             ("sub", f"\n路径：Mods = {config.MODS_DIR}\n备份 = {config.BACKUP_ROOT}\n报告 = {config.REPORT_DIR}"),
