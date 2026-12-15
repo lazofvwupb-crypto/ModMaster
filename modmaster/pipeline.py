@@ -674,6 +674,366 @@ def disable_mod(
             "message": f"已禁用 {target.name}（文件保留，可随时重新启用）" + (f"；{reason}" if reason else "")}
 
 
+# ---------------------------------------------------------------------------
+# 多版本包：一个文件夹装同一角色的多个版本，游戏内切换，同一时间只启用一个
+# ---------------------------------------------------------------------------
+_VARIANT_PAREN_RE = re.compile(r"^(.*?)\s*[\(\[（【]([^()\[\]（）【】]*)[\)\]）】]\s*$")
+_VARIANT_VER_RE = re.compile(r"^(.*?)[\s_\-]+v(\d+)\s*$", re.IGNORECASE)
+
+
+def _variant_parts(name: str) -> tuple[str, str]:
+    """解析多版本包命名：`ImmersiveTartaglia (v1)` → ("ImmersiveTartaglia", "v1")；
+    没有括注/版本后缀 → (name, "")。"""
+    n = (name or "").strip()
+    m = _VARIANT_PAREN_RE.match(n)
+    if m and len(m.group(1).strip()) >= 4:
+        return m.group(1).strip(), m.group(2).strip()
+    m = _VARIANT_VER_RE.match(n)
+    if m and len(m.group(1).strip()) >= 4:
+        return m.group(1).strip(), f"v{m.group(2)}"
+    return n, ""
+
+
+def _alias_key(text: str) -> str:
+    """名字比较用的小写归一化（去空格/分隔符，保留中英日韩文字）。"""
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", "", (text or "").lower())
+
+
+def _group_plan_items(named: list[tuple[Path, str]]) -> list[dict]:
+    """把同一批导入里「同角色 + 同名前缀 + 括注版本」的多个根合并成一个多版本包（安装为一个 Mod 文件夹）。
+
+    例：`ImmersiveTartaglia (v1)` / `(v2)` / `(v3)` / `(v4 - manual)` → 一个包 `ImmersiveTartaglia`，
+    内含 v1 / v2 / v3 / v4 - manual 四个版本；安装后只启用其中一个（其余禁用，可在软件内「🔀 切换版本」切换，
+    游戏内也能用 mod 自带的按键切换）。名称没有版本后缀、或角色识别不一致的根保持独立安装。
+
+    返回安装项列表（保持原顺序）：
+      {"kind": "single", "name": nm, "root": r}
+      {"kind": "group", "name": base, "variants": [{"root": r, "orig": nm, "label": label}, ...]}
+    """
+    try:
+        from . import chars as chars_mod
+    except Exception:
+        chars_mod = None
+    buckets: dict[str, list[tuple[Path, str, str]]] = {}
+    order: list[str] = []
+    for r, nm in named:
+        base, label = _variant_parts(nm)
+        key = _alias_key(base)
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append((r, nm, label))
+    items: list[dict] = []
+    for key in order:
+        members = buckets[key]
+        base = _variant_parts(members[0][1])[0]
+        can_group = len(members) >= 2 and all(lbl for _, _, lbl in members) and len(key) >= 4
+        if can_group and chars_mod is not None:
+            ids: set[str] = set()
+            for rr, nm, _lbl in members:
+                try:
+                    cid = (chars_mod.identify([nm], rr).get("character") or {}).get("char_id") or ""
+                except Exception:
+                    cid = ""
+                if cid:
+                    ids.add(cid)
+            if len(ids) > 1:
+                can_group = False
+        if can_group:
+            labels: list[str] = []
+            for _rr, _nm, lbl in members:
+                safe = _safe_name(lbl) or "main"
+                cand = safe
+                n = 2
+                while cand.lower() in {x.lower() for x in labels}:
+                    cand = f"{safe}_{n}"
+                    n += 1
+                labels.append(cand)
+            items.append({
+                "kind": "group",
+                "name": _safe_name(base),
+                "variants": [
+                    {"root": rr, "orig": nm, "label": labels[i]}
+                    for i, (rr, nm, _lbl) in enumerate(members)
+                ],
+            })
+            continue
+        for rr, nm, _lbl in members:
+            items.append({"kind": "single", "name": _safe_name(nm), "root": rr})
+    return items
+
+
+def _choose_default_variant(labels: list[str]) -> str:
+    """默认启用哪个版本：优先名字含 manual / 手动（游戏内可随意切换），否则第一个。"""
+    for lbl in labels:
+        low = lbl.lower()
+        if "manual" in low or "手动" in low:
+            return lbl
+    return labels[0] if labels else ""
+
+
+def list_variants(mod_root: Path | str, stats: bool = True) -> list[dict]:
+    """列出多版本包的各个版本（直属子目录，各自是一个完整 Mod）。
+
+    判定：mod_root 根级没有活动 INI（否则就是普通 Mod），且至少有 2 个直属子目录根上有 INI。
+    非多版本包返回 []。返回 [{name, path, enabled, active_inis, size_text, files}]。
+    """
+    from .inifile import is_disabled_name
+    root = Path(mod_root)
+    if not root.is_dir():
+        return []
+    try:
+        if any(p.parent == root for p in scanner.iter_active_inis(root)):
+            return []
+    except Exception:
+        pass
+    out: list[dict] = []
+    try:
+        children = [d for d in root.iterdir() if d.is_dir()]
+    except OSError:
+        return []
+    for d in sorted(children, key=lambda x: x.name.lower()):
+        if d.name in config.RESERVED_MOD_DIRS or d.name.startswith("."):
+            continue
+        inis = [p for p in d.glob("*.ini") if p.is_file()]
+        if not inis:
+            continue
+        active = [p for p in inis if not is_disabled_name(p.name)]
+        st = {"size_text": "?", "files": 0}
+        if stats:
+            try:
+                st = scanner.quick_stats(d)
+            except Exception:
+                st = {"active_inis": 0, "size_bytes": 0, "size_text": "?", "files": 0, "dds": 0}
+        out.append({
+            "name": d.name,
+            "path": str(d),
+            "enabled": bool(active),
+            "active_inis": len(active),
+            "size_text": st.get("size_text", "?"),
+            "files": st.get("files", 0),
+        })
+    return out if len(out) >= 2 else []
+
+
+def switch_variant(mod_dir: Path | str, variant: str) -> dict:
+    """切换多版本包：只启用 `variant`（子目录名），禁用其它版本；不删除任何文件。
+
+    返回 {ok, active, changed, errors, message}。
+    """
+    root = Path(mod_dir)
+    vs = list_variants(root)
+    if not vs:
+        return {"ok": False, "active": "", "changed": [], "errors": [],
+                "message": "这个 Mod 不是多版本包（没有可切换的子版本）"}
+    target = next((v for v in vs if v["name"] == variant), None)
+    if target is None:
+        return {"ok": False, "active": "", "changed": [], "errors": [],
+                "message": f"找不到版本「{variant}」"}
+    importer = _load_module("importer")
+    changed: list[str] = []
+    errors: list[str] = []
+    for v in vs:
+        if v["name"] == target["name"]:
+            if not v["enabled"]:
+                try:
+                    r = importer.set_enabled(Path(v["path"]), True)
+                    if r.get("ok"):
+                        changed.append(v["name"])
+                    else:
+                        errors.append(f"{v['name']}: {r.get('message', '')}")
+                except Exception as exc:
+                    errors.append(f"{v['name']}: {exc}")
+        else:
+            if v["enabled"]:
+                try:
+                    r = importer.set_enabled(Path(v["path"]), False)
+                    if r.get("ok"):
+                        changed.append(v["name"])
+                    else:
+                        errors.append(f"{v['name']}: {r.get('message', '')}")
+                except Exception as exc:
+                    errors.append(f"{v['name']}: {exc}")
+    msg = f"已切换到版本「{target['name']}」" + (f"（其它 {len(vs) - 1} 个版本已禁用）" if len(vs) > 1 else "")
+    if errors:
+        msg += "；部分失败：" + "；".join(errors)
+    return {"ok": not errors, "active": target["name"], "changed": changed, "errors": errors, "message": msg}
+
+
+def _install_variant_group(
+    item: dict,
+    work: Path,
+    md: Path,
+    ts: str,
+    *,
+    source: str = "",
+    do_repair: bool = True,
+    modules: Sequence[str] | None = None,
+    conflict: str = "ask",
+    progress: ProgressFn = None,
+    idx: int = 0,
+    total: int = 1,
+) -> dict:
+    """多版本包导入：逐版本修复 → 合并进 `Mods/<包名>/<版本>/` → 只启用默认版本 → 安装为一个 Mod。"""
+    base = item["name"]
+    variants = item["variants"]
+    t0 = time.time()
+    backup_dir = config.BACKUP_ROOT / f"import_{_safe_name(base)}_{ts}"
+    n = 1
+    while backup_dir.exists():
+        n += 1
+        backup_dir = config.BACKUP_ROOT / f"import_{_safe_name(base)}_{ts}_{n}"
+    group_root = work / f"group_{idx}" / _safe_name(base)
+    if group_root.exists():
+        shutil.rmtree(group_root, ignore_errors=True)
+    group_root.mkdir(parents=True, exist_ok=True)
+    actions: list[dict] = []
+    changed: list[str] = []
+    created: list[str] = []
+    warnings: list[str] = []
+    errors: list[str] = []
+    preview_actions: list[dict] = []
+    before_stats: list[dict] = []
+    after_stats: list[dict] = []
+    staging_variants: dict[str, Path] = {}
+    try:
+        work_res = work.resolve()
+    except OSError:
+        work_res = work
+    for vi, v in enumerate(variants):
+        label = v["label"]
+        root = Path(v["root"])
+        staging = work / f"gstage_{idx}_{vi}" / _safe_name(label)
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            under_work = str(root.resolve()).lower().startswith(str(work_res).lower())
+        except Exception:
+            under_work = False
+        try:
+            if under_work:
+                shutil.move(str(root), str(staging))
+            else:
+                shutil.copytree(root, staging, ignore=shutil.ignore_patterns("__pycache__", "Thumbs.db", "desktop.ini"))
+        except Exception as exc:
+            errors.append(f"[{label}] 准备失败：{exc}")
+            continue
+        staging_variants[label] = staging
+        try:
+            preview_actions.extend(plan_mod(staging, modules=modules, progress=progress))
+        except Exception:
+            pass
+        if do_repair:
+            _emit(progress, "import", f"智能修复 {base} · {label}…", base,
+                  0.3 + 0.35 * (idx + vi / max(1, len(variants))) / max(1, total))
+            rv = _run_repair(staging, backup_dir / _safe_name(label), modules=modules,
+                             progress=progress, label=f"{base}/{label}")
+            actions.extend(rv.get("actions", []))
+            changed.extend(f"{label}/{f}" for f in rv.get("changed_files", []))
+            created.extend(f"{label}/{f}" for f in rv.get("created_files", []))
+            warnings.extend(f"[{label}] {w}" for w in rv.get("warnings", []))
+            errors.extend(f"[{label}] {e}" for e in rv.get("errors", []))
+            if rv.get("before"):
+                before_stats.append(rv["before"])
+            if rv.get("after"):
+                after_stats.append(rv["after"])
+        else:
+            try:
+                st = scanner.quick_stats(staging)
+                before_stats.append(st)
+                after_stats.append(st)
+            except Exception:
+                pass
+
+    if not staging_variants:
+        return {"ok": False, "error": "；".join(errors) or "没有可安装的版本", "raw": None,
+                "installed": "", "backup_dir": "", "preview_actions": preview_actions, "errors": errors}
+
+    # 只启用默认版本，其余版本禁用（根级 INI 改名 DISABLED_*，文件全部保留，可随时切回）
+    chosen = _choose_default_variant(list(staging_variants.keys()))
+    importer = _load_module("importer")
+    variant_infos: list[dict] = []
+    for label, staging in staging_variants.items():
+        enabled_now = True
+        if label != chosen:
+            try:
+                r = importer.set_enabled(staging, False)
+                enabled_now = False
+                if not r.get("ok"):
+                    errors.append(f"[{label}] 禁用失败：{r.get('message', '')}")
+            except Exception as exc:
+                errors.append(f"[{label}] 禁用失败：{exc}")
+        target_dir = group_root / _safe_name(label)
+        try:
+            shutil.move(str(staging), str(target_dir))
+        except Exception as exc:
+            errors.append(f"[{label}] 合并失败：{exc}")
+            continue
+        variant_infos.append({"label": label, "enabled": enabled_now, "path": target_dir.name})
+
+    _emit(progress, "import", f"安装 {base} 到 Mods…", base, 0.72 + 0.18 * idx / max(1, total))
+    try:
+        inst = importer.install_mod(group_root, md, name=base, conflict=conflict)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "raw": None, "installed": "",
+                "backup_dir": str(backup_dir), "preview_actions": preview_actions, "errors": errors}
+    if not inst.get("ok"):
+        return {"ok": False, "error": inst.get("message", "安装失败"), "raw": None, "installed": "",
+                "backup_dir": str(backup_dir), "preview_actions": preview_actions, "errors": errors}
+    installed = Path(inst["path"])
+    final_name = installed.name
+
+    def _sum_stats(stats: list[dict]) -> dict:
+        total_bytes = sum(int(s.get("size_bytes", 0) or 0) for s in stats)
+        return {
+            "size_text": fsutil.human_size(total_bytes),
+            "active_inis": sum(int(s.get("active_inis", 0) or 0) for s in stats),
+            "size_bytes": total_bytes,
+            "files": sum(int(s.get("files", 0) or 0) for s in stats),
+            "dds": sum(int(s.get("dds", 0) or 0) for s in stats),
+        }
+
+    applied = [a for a in actions if a.get("applied")]
+    has_changes = bool(changed or created or applied)
+    raw = {
+        "ok": not errors,
+        "mod_name": final_name,
+        "mod_root": str(installed),
+        "backup_dir": str(backup_dir) if has_changes else "",
+        "actions": actions,
+        "applied": applied,
+        "changed_files": changed,
+        "created_files": created,
+        "warnings": warnings,
+        "errors": errors,
+        "before": _sum_stats(before_stats),
+        "after": _sum_stats(after_stats),
+        "duration": round(time.time() - t0, 2),
+        "per_module": {},
+        "variants": variant_infos,
+        "default_variant": chosen,
+    }
+    _write_manifest(backup_dir, "import", installed, final_name, raw,
+                    extra={"source": source, "installed": str(installed),
+                           "replaced_backup": inst.get("backup") or "",
+                           "variants": variant_infos, "default_variant": chosen})
+    labels_txt = " / ".join(v["label"] for v in variant_infos)
+    raw["report_md"], raw["report_json"] = write_report(
+        "导入", final_name, raw,
+        extra_lines=[
+            f"- 类型：多版本包（{len(variant_infos)} 个版本：{labels_txt}）",
+            f"- 安装位置：`{installed}`",
+            f"- 默认启用版本：`{chosen}`（其余版本已禁用，可在软件内「🔀 切换版本」切换；游戏内也可用 mod 自带按键切换）",
+            (f"- 旧版本已移入：`{inst['backup']}`" if inst.get("backup") else ""),
+            (f"- 重名已自动改名：{base} → {final_name}" if inst.get("renamed") else ""),
+        ],
+    )
+    return {"ok": True, "error": "", "raw": raw, "installed": str(installed),
+            "backup_dir": str(backup_dir), "preview_actions": preview_actions,
+            "variant_infos": variant_infos, "chosen": chosen}
+
+
 def import_source(
     source: Path | str,
     mods_dir: Path | str | None = None,
@@ -737,8 +1097,8 @@ def import_source(
             res.message = "未找到 mod"
             return res
 
-        # 命名与冲突预检
-        plan_items: list[tuple[Path, str, Path]] = []
+        # 命名
+        named: list[tuple[Path, str]] = []
         for r in roots:
             r = r.resolve()
             if len(roots) == 1 and name:
@@ -747,19 +1107,22 @@ def import_source(
                 nm = source.stem if source.is_file() else source.name
             else:
                 nm = r.name
-            nm = _safe_name(nm)
-            plan_items.append((r, nm, md / nm))
+            named.append((r, _safe_name(nm)))
+        # 多版本包：同角色 + 同名前缀 + 括注版本 → 合并成一个 Mod 文件夹（一个文件夹、游戏内切换、只启用一个版本）
+        items = _group_plan_items(named)
+        for it in items:
+            it["dst"] = md / it["name"]
         if conflict == "ask":
-            existing = [str(dst) for _, _, dst in plan_items if dst.exists()]
+            existing = [str(it["dst"]) for it in items if it["dst"].exists()]
             if existing:
                 res.needs_conflict = True
                 res.conflict_paths = existing
                 res.message = "目标 Mods 目录已存在同名 mod，需要选择处理方式"
-                res.mod_name = plan_items[0][1]
+                res.mod_name = items[0]["name"]
                 return res
 
         # 角色 / 模型查重（同角色已有 Mod → 让用户选择删旧或暂不导入）
-        target_names = {nm for _, nm, _ in plan_items}
+        target_names = {it["name"] for it in items}
         dup_exclude = set(target_names) | {str(x) for x in (delete_old or ())} | {str(x) for x in (disable_old or ())}
         if duplicate in ("ask", "skip"):
             try:
@@ -770,8 +1133,10 @@ def import_source(
                 seen_dup: set[str] = set()
                 dup_matches: list[dict] = []
                 new_items: list[dict] = []
-                for root, nm, _dst in plan_items:
-                    info = chars_mod.find_import_duplicates(root, [nm], md, exclude=dup_exclude)
+                for it in items:
+                    nm = it["name"]
+                    probe_root = it["variants"][0]["root"] if it["kind"] == "group" else it["root"]
+                    info = chars_mod.find_import_duplicates(probe_root, [nm], md, exclude=dup_exclude)
                     new_items.append({
                         "name": nm,
                         "char_label": info.get("char_label", "未识别角色"),
@@ -797,9 +1162,39 @@ def import_source(
         all_changed: list[str] = []
         backup_dirs: list[str] = []
         plans_preview: list[dict] = []
+        group_notes: list[str] = []
 
-        for idx, (root, nm, _dst) in enumerate(plan_items):
-            _emit(progress, "import", f"准备 {nm}（{idx + 1}/{len(plan_items)}）", nm, 0.12 + 0.1 * idx / max(1, len(plan_items)))
+        for idx, it in enumerate(items):
+            nm = it["name"]
+            if it["kind"] == "group":
+                # 多版本包：逐版本修复 → 合并进一个文件夹 → 只启用默认版本 → 安装为一个 Mod
+                g = _install_variant_group(it, work, md, ts, source=str(source), do_repair=do_repair,
+                                           modules=modules, conflict=conflict, progress=progress,
+                                           idx=idx, total=len(items))
+                plans_preview.append({"name": nm, "actions": g.get("preview_actions", [])})
+                raw = g.get("raw")
+                if not g.get("ok") or raw is None:
+                    res.errors.append(f"{nm} 安装失败：{g.get('error', '安装失败')}")
+                    if raw:
+                        results_raw.append(raw)
+                    continue
+                installed = Path(g["installed"])
+                installed_paths.append(str(installed))
+                backup_dirs.append(g.get("backup_dir", ""))
+                results_raw.append(raw)
+                all_actions.extend(raw.get("actions", []))
+                all_changed.extend(f"{installed.name}/{f}" for f in raw.get("changed_files", []))
+                if raw.get("warnings"):
+                    res.warnings.extend(f"[{installed.name}] {w}" for w in raw["warnings"])
+                if raw.get("errors"):
+                    res.errors.extend(f"[{installed.name}] {e}" for e in raw["errors"])
+                vlabels = " / ".join(v["label"] for v in g.get("variant_infos", []))
+                group_notes.append(
+                    f"「{installed.name}」是同一角色的多版本包（{len(g.get('variant_infos', []))} 个版本：{vlabels}），"
+                    f"已合并为一个 Mod，默认启用「{g.get('chosen', '')}」，其余版本已禁用（可用「🔀 切换版本」随时切换）")
+                continue
+            root = it["root"]
+            _emit(progress, "import", f"准备 {nm}（{idx + 1}/{len(items)}）", nm, 0.12 + 0.1 * idx / max(1, len(items)))
             # 文件夹源不在 work 下：复制到 work 再修，避免改动用户原目录
             try:
                 root_res = root.resolve()
@@ -828,14 +1223,14 @@ def import_source(
                 n += 1
                 backup_dir = config.BACKUP_ROOT / f"import_{_safe_name(nm)}_{ts}_{n}"
             if do_repair:
-                _emit(progress, "import", f"智能修复 {nm}…", nm, 0.3 + 0.35 * idx / max(1, len(plan_items)))
+                _emit(progress, "import", f"智能修复 {nm}…", nm, 0.3 + 0.35 * idx / max(1, len(items)))
                 raw = _run_repair(staging, backup_dir, modules=modules, progress=progress, label=nm)
             else:
                 raw = {"ok": True, "mod_name": nm, "mod_root": str(staging), "backup_dir": "", "actions": [],
                        "applied": [], "changed_files": [], "created_files": [], "warnings": [], "errors": [],
                        "before": {}, "after": {}, "duration": 0}
             # 安装
-            _emit(progress, "import", f"安装 {nm} 到 Mods…", nm, 0.7 + 0.2 * idx / max(1, len(plan_items)))
+            _emit(progress, "import", f"安装 {nm} 到 Mods…", nm, 0.7 + 0.2 * idx / max(1, len(items)))
             try:
                 inst = importer.install_mod(staging, md, name=nm, conflict=conflict)
             except Exception as exc:
@@ -925,6 +1320,8 @@ def import_source(
             if disabled_old:
                 res.message += (f"；已禁用旧 Mod：{', '.join(disabled_old)}"
                                 "（旧 Mod 文件保留，可在列表里启用它切回）")
+            if group_notes:
+                res.message += "；" + "；".join(group_notes)
         elif not res.message:
             res.message = res.errors[0] if res.errors else "导入失败"
         _emit(progress, "import", res.message, res.mod_name, 1.0)

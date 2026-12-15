@@ -34,7 +34,7 @@ from modmaster import chars, config, effective, pipeline, scanner
 from modmaster.models import ImportResult
 
 APP_TITLE = "ModMaster · 原神 Mod 智能修复大师"
-VERSION = "1.1.3"
+VERSION = "1.1.4"
 
 # ---- 配色 ----
 BG = "#0d1117"
@@ -371,6 +371,8 @@ class ModMasterApp:
         self.btn_scan_sel.pack(side="left", padx=(0, 6))
         self.btn_toggle = self._btn(act, "⏸ 禁用", self.on_toggle_selected, kind="secondary", pady=6)
         self.btn_toggle.pack(side="left", padx=(0, 6))
+        self.btn_variant = self._btn(act, "🔀 切换版本", self.on_switch_variant, kind="secondary", pady=6)
+        self.btn_variant.pack(side="left", padx=(0, 6))
         self.btn_undo = self._btn(act, "↩ 回滚 / 撤销导入", self.on_rollback_selected, kind="secondary", pady=6)
         self.btn_undo.pack(side="left", padx=(0, 6))
         self.btn_ini_sel = self._btn(act, "📝 INI 编辑", self.on_open_ini_editor, kind="secondary", pady=6)
@@ -539,6 +541,7 @@ class ModMasterApp:
             ("④ 进入游戏", "修复后切回游戏按 F10 重载；或用右上角「F10 重载」/「启动游戏」。个别仍异常的旧模型可回滚后按报告排查。"),
             ("⑤ 报告与回滚 / 删除", "每次修复/导入都会生成 Markdown 报告（reports 目录）和专属备份（backups 目录），可一键还原；不用的 Mod 在列表选中后点「🗑 删除」（或按 Delete 键）移入 Mods\\_backups\\deleted_<名字>_<时间>\\，文件保留可手动恢复。"),
             ("⑥ 角色查重与生效检测", "「🧬 角色查重」列出同角色 / 同模型重复的 Mod，冲突组会标 ⚠，可选中想用的那份点「🔁 切换到此」一键切换（旧 Mod 只禁用不删除，可随时切回），也可禁用或删除多余的那份（删除只是移入 Mods\\_backups，可恢复）；「✅ 生效检测」读取游戏日志 d3d11_log.txt，告诉你每个 Mod 是否真的被加载生效、还是需要重启验证。"),
+            ("⑦ 多版本包（一个文件夹多个版本）", "同一个 Mod 的多个版本（如「ImmersiveTartaglia (v1) / (v2) / (v3) / (v4 - manual)」）导入时会自动合并为一个文件夹，各版本放进子文件夹，只启用其中一个（默认优先启用带 manual / 手动 的版本），不会同时启用导致游戏内撕裂；选中它点「🔀 切换版本」可随时换一版（只停用其它版本，不删除文件）；如果该版本本身支持游戏内按键切换形态，启用它后进游戏按键即可。"),
         ]
         for title, body in steps:
             t.insert("end", title + "\n", "info")
@@ -595,6 +598,15 @@ class ModMasterApp:
             f"活动 INI：{st.get('active_inis', 0)} 个 · 被禁 INI：{st.get('disabled_inis', 0)} 个 · 文件 {st.get('files', 0)} 个（{st.get('size_text', '?')}，贴图 {st.get('dds', 0)} 张）",
             f"上次修复：{m.get('last_fix') or '无记录'}",
         ]
+        try:
+            vs = pipeline.list_variants(m["path"], stats=False)
+        except Exception:
+            vs = []
+        if vs:
+            active_v = next((v["name"] for v in vs if v.get("enabled")), "")
+            vtxt = "  /  ".join(f"{v['name']}{'（● 启用）' if v.get('enabled') else '（禁用）'}" for v in vs)
+            body.append(f"版本（多版本包，共 {len(vs)} 个）：{vtxt}")
+            body.append(f"当前启用版本：{active_v or '无（全部禁用）'} · 同一时间只启用一个版本；换一版用下方「🔀 切换版本」")
         t = self.detail_text
         t.configure(state="normal")
         t.delete("1.0", "end")
@@ -605,6 +617,7 @@ class ModMasterApp:
         t.insert("end", "· 「扫描此 Mod」：只读检查，列出所有待修与需注意项（不修改文件）\n", "body")
         t.insert("end", "· 「回滚 / 撤销导入」：修复过的 Mod 还原到修复前；导入的 Mod 则撤销导入（移入 Mods\\_backups，可恢复旧版本）\n", "body")
         t.insert("end", "· 「INI 编辑」：可视化修改该 Mod 的 INI，保存前自动备份\n", "body")
+        t.insert("end", "· 「🔀 切换版本」：多版本包（一个文件夹内含多个版本）专用——启用所选的版本、禁用其余版本（不删除文件；只对多版本包可用）\n", "body")
         t.insert("end", "· 「🗑 删除」：不用的 Mod 整个移入 Mods\\_backups\\deleted_<名字>_<时间>\\（文件保留可手动恢复）；也可选中后按 Delete 键\n", "body")
         t.configure(state="disabled")
 
@@ -676,6 +689,7 @@ class ModMasterApp:
         self.selected = name
         m = self.mods_by_name.get(name)
         self._update_toggle_btn()
+        self._update_variant_btn()
         if name in self.last_results:
             raw = self.last_results[name]
             self._render_actions(raw.get("actions", []), header=f"上次修复结果 · {name}",
@@ -693,6 +707,20 @@ class ModMasterApp:
             self.btn_toggle.configure(text="⏸ 禁用")
         else:
             self.btn_toggle.configure(text="▶ 启用")
+
+    def _update_variant_btn(self) -> None:
+        """多版本包才启用「🔀 切换版本」按钮。"""
+        m = self.mods_by_name.get(self.selected or "")
+        has = False
+        if m:
+            try:
+                has = len(pipeline.list_variants(m["path"], stats=False)) >= 2
+            except Exception:
+                has = False
+        try:
+            self.btn_variant.configure(state="normal" if has else "disabled")
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ 忙闲/进度
     def _set_busy(self, busy: bool, status: str = "") -> None:
@@ -755,6 +783,8 @@ class ModMasterApp:
             self._on_dup_delete_done(item[1], item[2])
         elif kind == "dup_switch_done":
             self._on_dup_switch_done(item[1], item[2], item[3])
+        elif kind == "variant_done":
+            self._on_variant_done(item[1], item[2], item[3])
         elif kind == "delete_done":
             self._on_delete_done(item[1], item[2])
         elif kind == "game_status":
@@ -1224,6 +1254,97 @@ class ModMasterApp:
         self.scan_cache.pop(name, None)
         for o in others:
             self.scan_cache.pop(o, None)
+        self.refresh_mods(select=name)
+
+    def on_switch_variant(self) -> None:
+        """多版本包：弹窗选一个版本启用，其余版本禁用（不删除任何文件）。"""
+        name = self._require_selected()
+        if not name or self.busy:
+            return
+        m = self.mods_by_name[name]
+        try:
+            vs = pipeline.list_variants(m["path"])
+        except Exception as exc:
+            messagebox.showwarning("提示", f"读取版本列表失败：{exc}", parent=self.root)
+            return
+        if len(vs) < 2:
+            messagebox.showinfo("提示", "这个 Mod 不是多版本包（没有可切换的子版本）。", parent=self.root)
+            return
+        cur = next((v["name"] for v in vs if v.get("enabled")), "")
+        dlg = tk.Toplevel(self.root)
+        dlg.title("切换 Mod 版本")
+        dlg.configure(bg=BG)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        w = 620
+        h = min(720, 330 + 40 * len(vs))
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        dlg.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+        dlg.resizable(False, False)
+        tk.Label(dlg, text="🔀  这个 Mod 是同一角色的多版本包", bg=BG, fg=TEXT,
+                 font=(FONT, 14, "bold")).pack(pady=(16, 4))
+        tk.Label(dlg, text=f"Mod：{name}（一个文件夹内含 {len(vs)} 个版本）", bg=BG, fg=TEXT,
+                 font=self.f_body).pack(anchor="w", padx=30)
+        tk.Label(dlg,
+                 text="同一时间只启用一个版本：多个版本同时启用会互相覆盖，游戏里会撕裂 / 错乱。\n"
+                      "切换只停用其它版本、不删除任何文件；如果该版本本身支持游戏内按键切换形态，启用它后进游戏按键即可。",
+                 bg=BG, fg=MUTED, font=self.f_small, justify="left").pack(anchor="w", padx=30, pady=(4, 8))
+        box = tk.Frame(dlg, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        box.pack(fill="x", padx=30, pady=(0, 8))
+        var = tk.StringVar(value=cur or vs[0]["name"])
+        for v in vs:
+            row = tk.Frame(box, bg=CARD)
+            row.pack(fill="x", padx=10, pady=4)
+            tk.Radiobutton(row, variable=var, value=v["name"], bg=CARD, fg=TEXT,
+                           activebackground=CARD, activeforeground=TEXT, selectcolor=CARD2,
+                           highlightthickness=0, bd=0, cursor="hand2").pack(side="left")
+            st = "● 启用中" if v.get("enabled") else "○ 已禁用"
+            tk.Label(row, text=f"{v['name']}   ·   {st}   ·   {v.get('size_text', '?')}",
+                     bg=CARD, fg=TEXT, font=self.f_body, anchor="w").pack(side="left", padx=(2, 0))
+            if v["name"] == cur:
+                tk.Label(row, text="（当前）", bg=CARD, fg=GREEN_T, font=self.f_small).pack(side="left", padx=(6, 0))
+        result: dict = {"v": None}
+        def choose(val):
+            result["v"] = val
+            dlg.destroy()
+        def do_switch():
+            target = var.get()
+            if not target:
+                return
+            if target == cur and sum(1 for v in vs if v.get("enabled")) == 1:
+                messagebox.showinfo("提示", f"「{target}」已经处于启用状态。", parent=dlg)
+                return
+            choose(target)
+        box2 = tk.Frame(dlg, bg=BG)
+        box2.pack(fill="x", padx=30, pady=(0, 12))
+        self._btn(box2, "✅ 启用所选版本（其它版本禁用，不删除文件）", do_switch,
+                  kind="primary", pady=9, track=False).pack(fill="x", pady=2)
+        self._btn(box2, "取消", lambda: choose(None), kind="ghost", pady=7, track=False).pack(fill="x", pady=2)
+        dlg.protocol("WM_DELETE_WINDOW", lambda: choose(None))
+        self.root.wait_window(dlg)
+        chosen = result["v"]
+        if not chosen:
+            return
+        self._set_busy(True, f"正在切换 {name} 的版本…")
+        self._log(f"切换版本：{name} → {chosen}")
+        def work():
+            try:
+                res = pipeline.switch_variant(m["path"], chosen)
+            except Exception as exc:
+                res = {"ok": False, "message": str(exc)}
+            self.q.put(("variant_done", name, chosen, res))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_variant_done(self, name: str, chosen: str, res: dict) -> None:
+        self._set_busy(False, "版本切换完成")
+        self._log(f"{name}：{res.get('message', '')}")
+        if not res.get("ok"):
+            messagebox.showwarning("提示", res.get("message", "切换版本失败"), parent=self.root)
+        else:
+            txt = f"已切换版本：{name} → {chosen}（切回游戏按 F10 重载）"
+            self.status_lbl.configure(text=txt[:90])
+            self._log(txt)
+        self.scan_cache.pop(name, None)
         self.refresh_mods(select=name)
 
     def on_dup_delete(self) -> None:
@@ -1777,6 +1898,7 @@ class ModMasterApp:
                      "2. 已安装的 mod：点左侧「⚡ 一键扫描并修复全部」，或选中某个 Mod 点「🔧 修复此 Mod」。\n"
                      "3. 切回游戏按 F10 重载（或点右上角「🔄 F10 重载」）；首次启动点「🚀 启动游戏」。\n"
                      "4. 不用的 Mod：在列表选中后点「🗑 删除」（或按 Delete 键）→ 确认 → 整个 Mod 移入 Mods\\_backups\\deleted_<名字>_<时间>\\，想恢复手动移回即可。\n\n"),
+            ("body", "5. 多版本包（同一 Mod 的多个版本，如 v1 / v2 / v3 / v4 - manual）：导入时自动合并成一个文件夹，只启用默认版本（优先 manual / 手动）；选中后点「🔀 切换版本」选择要启用的版本即可（只停用其它版本，不删除文件），切回游戏按 F10 重载。\n\n"),
             ("info", "二、它会自动做什么\n"),
             ("body", "· 哈希修复：把旧版本哈希映射到 7.2（4.1/4.3/4.4-4.7/5.4/7.2 映射表；4.1 角色还会重映射 blend 顶点组）。\n"
                      "· 撕裂修复：补全/修正 VertexLimitRaise 的 override_vertex_count、override_byte_stride；检查 Position/Blend/Texcoord/IB 资源缺失与 stride 异常。\n"
@@ -1789,6 +1911,7 @@ class ModMasterApp:
                      "· 每次修复/导入都会写 Markdown 报告到 reports\\ 目录。\n\n"),
             ("info", "四、为什么还会有人物撕裂 / 变绿？\n"),
             ("body", "· 撕裂：极旧模型（哈希已不在映射表里、顶点数/IB 结构已不兼容 7.2）；报告会标 ⚠️ 需注意项；可回滚后换 7.2 版 mod。\n"
+                     "· 同一 Mod 的多个版本（v1 / v2 / v3 / v4）被同时启用：它们覆盖相同的模型哈希、互相覆盖绘制，游戏内表现为撕裂 / 错乱——只启用一个版本即可（多版本包导入时已自动合并为一个文件夹并只启用默认版本；已分开成多个文件夹的可选中后逐个用「⏸ 禁用」只留一个，或用「🔀 切换版本」）。\n"
                      "· 变绿：贴图槽位/法线/ORFix 未生效或游戏未重载；确认已 F10，且 mod 内没有残留的旧 ShaderRegex/AGMG 着色器覆盖（见报告警告）。\n"
                      "· 多个 mod 抢同一个角色：列表里同角色启用多份时会标「⚠同角色」，可到「🧬 角色查重」页签一键禁用或删除多余的那份（一个角色只保留一份）；导入同角色 Mod 时也会弹窗让你选择：禁用旧版并导入新版（不删除，可随时切回）/ 删除旧版 / 暂不导入 / 仍然导入。\n\n"),
             ("info", "五、角色查重与生效检测\n"),
@@ -1802,6 +1925,7 @@ class ModMasterApp:
             ("info", "六、其他\n"),
             ("body", "· 7z/rar：本机未装 7-Zip/WinRAR 时，请把压缩包转成 zip 或解压后拖入文件夹。\n"
                      "· 禁用/启用：选中 Mod 点「⏸ 禁用 / ▶ 启用」，禁用只是给活动 INI 加 DISABLED 前缀并记录清单，可一键恢复。\n"
+                     "· 切换版本（🔀）：多版本包专用——弹窗里选一个版本启用，其余版本禁用（不删除文件）；只有多版本包（一个文件夹内含多个版本子目录）时按钮可用。\n"
                      "· 删除 Mod：主列表选中 →「🗑 删除」或 Delete 键（移入 Mods\\_backups 回收站，不真删；也可在「🧬 角色查重」里删除所选）。\n"
                      "· INI 编辑器：选中 Mod →「📝 INI 编辑」，保存前自动备份，可恢复最近备份。\n"),
             ("sub", f"\n路径：Mods = {config.MODS_DIR}\n备份 = {config.BACKUP_ROOT}\n报告 = {config.REPORT_DIR}"),

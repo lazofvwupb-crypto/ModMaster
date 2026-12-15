@@ -365,18 +365,47 @@ def _check_old_texture_bindings(mod_root: Path, active_inis: List[Path], actions
 # 2.5 缺少 ORFix / NNFix 调用（旧槽位 / 新槽位缺 ORFix）
 # ---------------------------------------------------------------------------
 def _orfix_library_available(mod_root: Path) -> bool:
-    """Mods 目录下是否存在带 `namespace = global\\ORFix` 的全局库（如 BufferValues/ORFix.ini）。"""
-    mods_dir = mod_root.parent
-    if not mods_dir.is_dir():
-        return False
-    candidates = list(mods_dir.glob("*/ORFix.ini")) + list(mods_dir.glob("*/*/ORFix.ini"))
-    for p in candidates:
+    """Mods 目录下是否存在带 `namespace = global\\ORFix` 的全局库（如 BufferValues/ORFix.ini）。
+
+    查找顺序：mod_root 的父目录（正常扫描/修复时即 Mods 目录），及本应用配置的真实 Mods 目录
+    （导入 staging 位于 work/ 下时，父目录是临时目录，但安装后仍会落到真实 Mods，全局库以真实 Mods 为准）。
+    """
+    dirs: list[Path] = [Path(mod_root).parent]
+    try:
+        from . import config  # 延迟导入，避免循环依赖
+        # 仅当 mod_root 位于本应用的 work/ 暂存区（导入 staging）时，才回退到真实 Mods 目录；
+        # 其它位置（如测试用的临时 Mods 目录）只认自己的父目录，避免误判全局库存在。
         try:
-            txt = read_text(p)
-        except Exception:
+            under_app = str(Path(mod_root).resolve()).lower().startswith(str(Path(config.APP_ROOT).resolve()).lower())
+        except OSError:
+            under_app = False
+        real = Path(config.MODS_DIR)
+        if under_app and real not in dirs:
+            dirs.append(real)
+    except Exception:
+        pass
+    seen: set[Path] = set()
+    for mods_dir in dirs:
+        try:
+            if not mods_dir.is_dir():
+                continue
+        except OSError:
             continue
-        if "commandlistorfix" in txt.lower() or _ORFIX_NAMESPACE_RE.search(txt):
-            return True
+        candidates = list(mods_dir.glob("*/ORFix.ini")) + list(mods_dir.glob("*/*/ORFix.ini"))
+        for p in candidates:
+            try:
+                key = p.resolve()
+            except OSError:
+                key = p
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                txt = read_text(p)
+            except Exception:
+                continue
+            if "commandlistorfix" in txt.lower() or _ORFIX_NAMESPACE_RE.search(txt):
+                return True
     return False
 
 

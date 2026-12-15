@@ -280,6 +280,21 @@ def install_mod(src_mod_root: Path, mods_dir: Path, name: str | None = None,
         }
 
 
+def _rename_retry(src: Path, dst: Path, tries: int = 4, delay: float = 0.12) -> None:
+    """Windows 上 INI 改名偶尔被杀软/索引器短暂占用（WinError 32），带短重试。"""
+    import time
+    last: Exception | None = None
+    for i in range(tries):
+        try:
+            src.rename(dst)
+            return
+        except PermissionError as e:
+            last = e
+            time.sleep(delay * (i + 1))
+    if last is not None:
+        raise last
+
+
 def set_enabled(mod_root: Path, enabled: bool) -> dict[str, Any]:
     """启用/禁用 mod。
     
@@ -308,7 +323,7 @@ def set_enabled(mod_root: Path, enabled: bool) -> dict[str, Any]:
         while target.exists():
             target = mod_root / f"{Path(new_name).stem}_{counter}{Path(new_name).suffix}"
             counter += 1
-        ini_path.rename(target)
+        _rename_retry(ini_path, target)
         changed.append(str(ini_path.relative_to(mod_root)))
     
     if enabled:
@@ -374,7 +389,7 @@ def set_enabled(mod_root: Path, enabled: bool) -> dict[str, Any]:
                 new_name = f"DISABLED_{counter}_{ini_path.name}"
                 counter += 1
             
-            ini_path.rename(mod_root / new_name)
+            _rename_retry(ini_path, mod_root / new_name)
             changed.append(rel_path)
             manifest_data.append(str((mod_root / new_name).relative_to(mod_root)))
         
