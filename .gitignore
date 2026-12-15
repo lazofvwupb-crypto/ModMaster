@@ -1,0 +1,16 @@
+# 运行时产物与本地数据（不随仓库分发）
+backups/
+work/
+reports/
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+*.log
+*.tmp
+*.bak
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

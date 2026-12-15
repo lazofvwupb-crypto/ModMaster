@@ -1,0 +1,534 @@
+"""INI 智能编辑：防变绿/防冲突/旧写法规范化。
+
+职责：
+1. 同 mod 多活动 INI 冲突处理（智能分层检测）
+2. 旧版贴图槽位规范化（ps-t0=Diffuse/ps-t1=NormalMap → 7.2 约定 ps-t0=NormalMap、ps-t1=Diffuse，
+   并补 `run = CommandList\\global\\ORFix\\ORFix`），这是"人物变绿"的高置信度修复
+3. 高置信度路径混用修复（filename/include 值内混用 / 与 \\ 时统一为 /）
+4. 空/损坏 INI、重复 section、旧 ShaderRegex/AGMG 覆盖等检测与提示
+
+规则：
+- INI-DUP: 多 INI 冲突/重复处理
+- TEX-SLOT: 贴图槽位规范化
+- TEX-OLD: 旧 AGMG / ShaderRegex 覆盖提示
+- PATH-FIX: 路径混用修复
+- INI-CLEAN: INI 清理/提示
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from . import scanner
+from .fsutil import backup_files, read_text, rel_to
+from .inifile import KEYVAL_RE, read_ini
+from .models import Action
+
+# ps-tN = ResourceXxx.0  [; 注释]
+_PS_T_RE = re.compile(r"^(\s*)(\$?ps-t(\d+))(\s*=\s*)(\S+)(.*)$", re.IGNORECASE)
+# filename = ... / include = ...
+_PATH_KEY_RE = re.compile(r"^(\s*)(filename|include)(\s*=\s*)(.*)$", re.IGNORECASE)
+_ORFIX_RUN_RE = re.compile(r"run\s*=\s*commandlist\\global\\orfix\\(?:orfix|nnfix)", re.IGNORECASE)
+_OLD_SHADER_RE = re.compile(r"shaderregex|\bAGMG\b", re.IGNORECASE)
+ORFIX_RUN_LINE = "run = CommandList\\global\\ORFix\\ORFix"
+
+
+# ---------------------------------------------------------------------------
+# 对外：plan / apply
+# ---------------------------------------------------------------------------
+def plan(mod_root: Path) -> list[Action]:
+    """只读扫描：返回需要处理的 INI 问题（不修改任何文件）。"""
+    actions: list[Action] = []
+    active_inis = scanner.iter_active_inis(mod_root)
+
+    _check_ini_conflicts(mod_root, active_inis, actions)
+    _check_old_texture_bindings(mod_root, active_inis, actions)
+    _check_path_issues(mod_root, active_inis, actions)
+    _check_ini_issues(mod_root, active_inis, actions)
+    return actions
+
+
+def apply(mod_root: Path, backup_dir: Path) -> list[Action]:
+    """应用 INI 修复。先备份再修改，返回实际已修复的 action。"""
+    plan_actions = plan(mod_root)
+    applied_actions: list[Action] = []
+
+    # 1) 只备份 fix 动作涉及的文件（先去重）
+    files_to_backup: list[str] = []
+    seen: set[str] = set()
+    for action in plan_actions:
+        if action.severity != "fix" or not action.files:
+            continue
+        for f in action.files:
+            if f not in seen:
+                seen.add(f)
+                files_to_backup.append(f)
+    for action in plan_actions:
+        if action.severity == "warn" and action.rule == "INI-DUP":
+            for f in action.files:
+                if f not in seen and (mod_root / f).is_file():
+                    seen.add(f)
+                    files_to_backup.append(f)
+    if files_to_backup:
+        try:
+            backup_files(mod_root, backup_dir, files_to_backup)
+        except Exception:
+            # 备份失败不阻塞，但记录到 action.error
+            for a in plan_actions:
+                if a.severity == "fix":
+                    a.error = "备份失败，未执行修改"
+            return [a for a in plan_actions if a.severity == "warn"]
+
+    # 2) 逐项应用 fix
+    for action in plan_actions:
+        if action.severity != "fix" or not action.files:
+            continue
+        ini_path = mod_root / action.files[0]
+        if not ini_path.is_file():
+            action.error = "目标文件不存在"
+            continue
+        try:
+            ini = read_ini(ini_path)
+            if action.rule == "INI-DUP":
+                _disable_duplicate_ini(ini_path, action, mod_root)
+                action.applied = True
+            elif action.rule == "TEX-SLOT":
+                if _fix_texture_slots(ini, ini_path, action):
+                    action.applied = True
+                else:
+                    action.error = "未找到可规范化的旧版槽位绑定"
+            elif action.rule == "PATH-FIX":
+                if _fix_path_mixing(ini, ini_path, action):
+                    action.applied = True
+                else:
+                    action.error = "未找到需修复的路径值"
+            elif action.rule == "INI-CLEAN":
+                if _clean_ini(ini, ini_path, action):
+                    action.applied = True
+            if action.applied:
+                applied_actions.append(action)
+        except Exception as exc:  # 单项失败不影响其他项/其他模块
+            action.error = f"{type(exc).__name__}: {exc}"
+
+    # 3) 把本次未修复但需要用户注意的 warn 也带出去（pipeline 会汇总到报告）
+    for action in plan_actions:
+        if action.severity == "warn" and action not in applied_actions:
+            applied_actions.append(action)
+    return applied_actions
+
+
+# ---------------------------------------------------------------------------
+# 1. 多 INI 冲突 / 重复
+# ---------------------------------------------------------------------------
+def _check_ini_conflicts(mod_root: Path, active_inis: List[Path], actions: List[Action]) -> None:
+    """检查同 mod 多活动 INI 冲突（智能分层检测）。"""
+    hash_to_inis: Dict[str, List[Tuple[Path, Dict]]] = {}
+
+    for ini_path in active_inis:
+        ini = read_ini(ini_path)
+        for section in ini.sections:
+            if not section.name.lower().startswith("textureoverride"):
+                continue
+            kv_pairs = _parse_section_kv(section.body())
+            hash_val = kv_pairs.get("hash", "").strip().lower()
+            if not hash_val:
+                continue
+            is_draw_binding = _is_draw_binding_section(section, ini)
+            has_switching = _has_switching_logic(ini)
+            hash_to_inis.setdefault(hash_val, []).append((ini_path, {
+                "section": section,
+                "is_draw_binding": is_draw_binding,
+                "has_switching": has_switching,
+                "section_name": section.name,
+            }))
+
+    for hash_val, ini_data_list in hash_to_inis.items():
+        # 同一 INI 内多个 section 共用 hash（头/身体/装饰）是正常写法，不算多 INI 冲突
+        unique_inis = {p for p, _ in ini_data_list}
+        if len(unique_inis) <= 1:
+            continue
+
+        draw_binding_inis = [(p, d) for p, d in ini_data_list if d["is_draw_binding"]]
+        if len({p for p, _ in draw_binding_inis}) <= 1:
+            continue  # 只有一个或没有绘制级绑定 INI，可能是功能分层
+
+        has_switching = any(d["has_switching"] for _, d in ini_data_list)
+        if has_switching:
+            actions.append(Action(
+                kind="inifix",
+                rule="INI-DUP",
+                title=f"多 INI 使用相同 hash {hash_val}（可能的功能分层）",
+                detail=f"检测到多个 INI 使用 hash {hash_val}，但包含切换逻辑，可能是作者有意设计；如出现模型错乱可只保留一个启用",
+                files=[rel_to(p, mod_root) for p, _ in ini_data_list],
+                severity="warn",
+            ))
+            continue
+
+        # 无切换逻辑：内容完全相同的视为重复，保留主 INI（优先命名含 main/merged/主名），禁用其余
+        ordered = sorted(draw_binding_inis, key=lambda item: _main_ini_rank(item[0]))
+        main_ini = ordered[0][0]
+        main_content = _norm_text(read_text(main_ini))
+        duplicates: list[Path] = []
+        others: list[Path] = []
+        for ini_path, _ in ordered[1:]:
+            if ini_path == main_ini:
+                continue
+            if _norm_text(read_text(ini_path)) == main_content:
+                duplicates.append(ini_path)
+            else:
+                others.append(ini_path)
+
+        if duplicates:
+            for dup_ini in duplicates:
+                actions.append(Action(
+                    kind="inifix",
+                    rule="INI-DUP",
+                    title="重复 INI 检测到",
+                    detail=f"INI {dup_ini.name} 与主 INI {main_ini.name} 内容重复，将被禁用（改名 DISABLED_ 前缀，可回滚/启用）",
+                    files=[rel_to(dup_ini, mod_root)],
+                    severity="fix",
+                ))
+        if others:
+            actions.append(Action(
+                kind="inifix",
+                rule="INI-DUP",
+                title=f"多 INI 抢同一模型 hash {hash_val}",
+                detail=(
+                    f"{main_ini.name} 与 {', '.join(p.name for p in others)} 内容不同但都绑定绘制级 "
+                    f"hash {hash_val}，同时启用可能互相覆盖导致人物撕裂/错乱；建议只保留一个启用"
+                ),
+                files=[rel_to(main_ini, mod_root)] + [rel_to(p, mod_root) for p in others],
+                severity="warn",
+            ))
+
+
+def _norm_text(text: str) -> str:
+    return text.replace("\ufeff", "").replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _main_ini_rank(path: Path) -> Tuple[int, int, str]:
+    """主 INI 排序键：越靠前越优先保留。"""
+    low = path.stem.lower()
+    if low in ("main", "merged", "mod", "default"):
+        rank = 0
+    elif low in ("help", "hotkey", "readme", "key", "keys", "settings", "config"):
+        rank = 3
+    else:
+        rank = 1
+    # 越短越像主 INI
+    return (rank, -len(path.name), low)
+
+
+_DRAW_KEYWORDS = ("vb0", "vb1", "ib", "draw=", "drawindexed=", "handling = skip")
+
+
+def _is_draw_binding_section(section, ini) -> bool:
+    """判断 section 是否是“绘制级绑定”（真正参与渲染 vbo/ib/贴图）。
+
+    两种常见写法都要覆盖：
+    - 绘制指令直接内联在 TextureOverride section 里（vb0 = ... / draw = ...）
+    - TextureOverride 里 `run = CommandListX`，绘制指令在被引用的 CommandList section 里
+    """
+    body = "\n".join(section.body())
+    low = body.lower()
+    for keyword in _DRAW_KEYWORDS:
+        if keyword in low:
+            return True
+    if "match_first_index" in low and any(k in low for k in ("ps-t0", "ps-t1", "ps-t2", "ib")):
+        return True
+    for m in re.finditer(r"^\s*run\s*=\s*(commandlist\S+)\s*$", body, re.IGNORECASE | re.MULTILINE):
+        target = m.group(1).strip().lower()
+        for sec in ini.sections:
+            if sec.name.lower() != target:
+                continue
+            sec_low = "\n".join(sec.body()).lower()
+            if any(k in sec_low for k in _DRAW_KEYWORDS):
+                return True
+            if "match_first_index" in sec_low and any(k in sec_low for k in ("ps-t0", "ps-t1", "ps-t2", "ib")):
+                return True
+    return False
+
+
+def _has_switching_logic(ini) -> bool:
+    """检查 INI 是否包含切换逻辑（KeySwap / condition / $变量）。"""
+    for section in ini.sections:
+        if "keyswap" in section.name.lower():
+            return True
+        body = "\n".join(section.body())
+        if "condition" in body or "$swapvar" in body or "$active" in body:
+            return True
+    return False
+
+
+def _parse_section_kv(lines: List[str]) -> Dict[str, str]:
+    kv_pairs: Dict[str, str] = {}
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith(";") or s.startswith("#"):
+            continue
+        if "=" in line:
+            key, value = line.split("=", 1)
+            kv_pairs[key.strip().lower()] = value.strip()
+    return kv_pairs
+
+
+# ---------------------------------------------------------------------------
+# 2. 旧版贴图槽位
+# ---------------------------------------------------------------------------
+def _slot_lines(ini, section) -> Dict[str, Tuple[int, str, str]]:
+    """收集 section 内 ps-tN 赋值：slot -> (行号, 资源名, 缩进)。"""
+    out: Dict[str, Tuple[int, str, str]] = {}
+    for idx in range(section.header_index + 1, min(section.end_index, len(ini.lines))):
+        ln = ini.lines[idx]
+        s = ln.strip()
+        if not s or s.startswith(";") or s.startswith("#"):
+            continue
+        m = _PS_T_RE.match(ln)
+        if not m:
+            continue
+        slot = m.group(3)
+        if slot not in out:
+            out[slot] = (idx, m.group(5), m.group(1))
+    return out
+
+
+def _is_legacy_slots(slots: Dict[str, Tuple[int, str, str]]) -> bool:
+    """旧版约定：ps-t0 指向 Diffuse，ps-t1 指向 NormalMap。"""
+    if "0" not in slots or "1" not in slots:
+        return False
+    r0 = slots["0"][1].lower()
+    r1 = slots["1"][1].lower()
+    return ("diffuse" in r0) and ("normal" in r1)
+
+
+def _check_old_texture_bindings(mod_root: Path, active_inis: List[Path], actions: List[Action]) -> None:
+    """检查旧版贴图槽位绑定 / 缺少 LightMap 槽位。"""
+    for ini_path in active_inis:
+        ini = read_ini(ini_path)
+        rel = rel_to(ini_path, mod_root)
+        for section in ini.sections:
+            if "commandlist" not in section.name.lower():
+                continue
+            slots = _slot_lines(ini, section)
+            if _is_legacy_slots(slots):
+                body = "\n".join(ini.lines[section.header_index + 1:section.end_index])
+                has_orfix = bool(_ORFIX_RUN_RE.search(body))
+                r0 = slots["0"][1]
+                r1 = slots["1"][1]
+                detail = (
+                    f"{section.name} 旧版槽位 ps-t0={r0}（漫反射）、ps-t1={r1}（法线）；"
+                    f"将规范化为 7.2 约定 ps-t0=NormalMap、ps-t1=Diffuse"
+                    + ("" if has_orfix else "，并补 run = CommandList\\global\\ORFix\\ORFix")
+                    + "（防人物变绿）"
+                )
+                actions.append(Action(
+                    kind="inifix",
+                    rule="TEX-SLOT",
+                    title="旧版贴图槽位绑定 → 规范化为 7.2 约定",
+                    detail=detail,
+                    files=[rel],
+                    severity="fix",
+                ))
+            # 引用 LightMap 但未绑定 ps-t2 → 只提示
+            body_low = "\n".join(section.body()).lower()
+            if "lightmap" in body_low and "2" not in slots and "ps-t2" not in body_low:
+                actions.append(Action(
+                    kind="inifix",
+                    rule="TEX-SLOT",
+                    title="缺少 LightMap 槽位",
+                    detail=f"{ini_path.name} 的 {section.name} 引用了 LightMap 但未绑定 ps-t2 槽位，可能导致光照异常（需人工确认）",
+                    files=[rel],
+                    severity="warn",
+                ))
+
+
+def _all_slot_lines(ini, section) -> List[Tuple[int, str, str, str]]:
+    """section 内所有 ps-tN 赋值（保留重复项，支持 if/else 多分支）。"""
+    out: List[Tuple[int, str, str, str]] = []
+    for idx in range(section.header_index + 1, min(section.end_index, len(ini.lines))):
+        ln = ini.lines[idx]
+        s = ln.strip()
+        if not s or s.startswith(";") or s.startswith("#"):
+            continue
+        m = _PS_T_RE.match(ln)
+        if m:
+            out.append((idx, m.group(3), m.group(5), m.group(1)))
+    return out
+
+
+def _fix_texture_slots(ini, ini_path: Path, action: Action) -> bool:
+    """把旧版 ps-t0=Diffuse / ps-t1=NormalMap 交换为 7.2 约定，并补 ORFix run 行。"""
+    changed = False
+    # 倒序处理，插入行不会影响前面 section 的行号
+    for section in reversed(ini.sections):
+        if "commandlist" not in section.name.lower():
+            continue
+        allslots = _all_slot_lines(ini, section)
+        t0 = [x for x in allslots if x[1] == "0"]
+        t1 = [x for x in allslots if x[1] == "1"]
+        if not t0 or not t1:
+            continue
+        # 多个分支时：要求全部 t0 都是 Diffuse、全部 t1 都是 NormalMap，按出现顺序成对交换
+        if (len(t0) == len(t1)
+                and all("diffuse" in x[2].lower() for x in t0)
+                and all("normal" in x[2].lower() for x in t1)):
+            pairs = list(zip(t0, t1))
+        elif _is_legacy_slots(_slot_lines(ini, section)):
+            pairs = [(t0[0], t1[0])]
+        else:
+            continue
+        for a, b in pairs:
+            idx_a, res_a = a[0], a[2]
+            idx_b, res_b = b[0], b[2]
+            ma = _PS_T_RE.match(ini.lines[idx_a])
+            mb = _PS_T_RE.match(ini.lines[idx_b])
+            if not ma or not mb:
+                continue
+            ini.lines[idx_a] = ini.lines[idx_a][:ma.start(5)] + res_b + ini.lines[idx_a][ma.end(5):]
+            ini.lines[idx_b] = ini.lines[idx_b][:mb.start(5)] + res_a + ini.lines[idx_b][mb.end(5):]
+        # 若 section 内没有 ORFix run 行则补上（插在 section 最后一个非空行之后）
+        body = "\n".join(ini.lines[section.header_index + 1:min(section.end_index, len(ini.lines))])
+        if not _ORFIX_RUN_RE.search(body):
+            pos = min(section.end_index, len(ini.lines))
+            while pos > section.header_index + 1 and not ini.lines[pos - 1].strip():
+                pos -= 1
+            ini.lines.insert(pos, f"{t0[0][3]}{ORFIX_RUN_LINE}")
+        changed = True
+    if changed:
+        ini.save()
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# 3. 路径混用
+# ---------------------------------------------------------------------------
+def _check_path_issues(mod_root: Path, active_inis: List[Path], actions: List[Action]) -> None:
+    """检查 filename/include 值内混用 / 与 \\ 的情况（高置信度）。"""
+    for ini_path in active_inis:
+        ini = read_ini(ini_path)
+        rel = rel_to(ini_path, mod_root)
+        for idx, ln in enumerate(ini.lines):
+            s = ln.strip()
+            if not s or s.startswith(";") or s.startswith("#"):
+                continue
+            m = _PATH_KEY_RE.match(ln)
+            if not m:
+                continue
+            value = _strip_inline_comment(m.group(4))[0].strip()
+            if "/" in value and "\\" in value:
+                actions.append(Action(
+                    kind="inifix",
+                    rule="PATH-FIX",
+                    title="路径分隔符混用",
+                    detail=f"{ini_path.name} 第 {idx + 1} 行 {m.group(2)}={value} 混用了 / 与 \\，统一为 /",
+                    files=[rel],
+                    severity="fix",
+                ))
+
+
+def _strip_inline_comment(value: str) -> Tuple[str, str]:
+    """把 '值 ; 注释' 拆成 (值, 注释含分号)；路径里几乎不会出现分号。"""
+    if ";" in value:
+        v, c = value.split(";", 1)
+        return v, ";" + c
+    return value, ""
+
+
+def _fix_path_mixing(ini, ini_path: Path, action: Action) -> bool:
+    changed = False
+    for idx, ln in enumerate(ini.lines):
+        s = ln.strip()
+        if not s or s.startswith(";") or s.startswith("#"):
+            continue
+        m = _PATH_KEY_RE.match(ln)
+        if not m:
+            continue
+        val, comment = _strip_inline_comment(m.group(4))
+        if "/" in val and "\\" in val:
+            new_val = val.replace("\\", "/")
+            ini.lines[idx] = ln[:m.start(4)] + new_val + comment
+            changed = True
+    if changed:
+        ini.save()
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# 4. INI 清理/提示
+# ---------------------------------------------------------------------------
+def _check_ini_issues(mod_root: Path, active_inis: List[Path], actions: List[Action]) -> None:
+    for ini_path in active_inis:
+        rel = rel_to(ini_path, mod_root)
+        try:
+            ini = read_ini(ini_path)
+
+            if not ini.text.strip():
+                actions.append(Action(
+                    kind="inifix", rule="INI-CLEAN", title="空 INI 文件",
+                    detail=f"INI {ini_path.name} 是空文件，无法提供任何绑定，建议删除或从压缩包重新解压",
+                    files=[rel], severity="warn",
+                ))
+                continue
+
+            if not ini.sections or not any(sec.name for sec in ini.sections):
+                actions.append(Action(
+                    kind="inifix", rule="INI-CLEAN", title="无 section 的 INI",
+                    detail=f"INI {ini_path.name} 没有有效的 [Section]，3DMigoto 不会加载任何内容",
+                    files=[rel], severity="warn",
+                ))
+                continue
+
+            # 重复 section 名称
+            seen: Dict[str, int] = {}
+            dup_names: List[str] = []
+            for sec in ini.sections:
+                if not sec.name:
+                    continue
+                low = sec.name.lower()
+                seen[low] = seen.get(low, 0) + 1
+                if seen[low] == 2 and sec.name not in dup_names:
+                    dup_names.append(sec.name)
+            if dup_names:
+                actions.append(Action(
+                    kind="inifix", rule="INI-CLEAN", title="重复 section",
+                    detail=f"INI {ini_path.name} 中重复定义了 section：{', '.join(dup_names[:5])}；后定义的会覆盖前者，可能造成绑定错乱，请人工确认",
+                    files=[rel], severity="warn",
+                ))
+
+            # 旧版 ShaderRegex / AGMG 覆盖
+            low_text = ini.text
+            if _OLD_SHADER_RE.search(low_text):
+                actions.append(Action(
+                    kind="inifix", rule="TEX-OLD", title="检测到旧版 ShaderRegex / AGMG 写法",
+                    detail=f"INI {ini_path.name} 含 ShaderRegex/AGMG 旧着色器覆盖，可能与 7.2 全局 ORFix 冲突导致变绿/材质异常；建议删除对应旧 shader 覆盖或换用 7.2 版 mod",
+                    files=[rel], severity="warn",
+                ))
+        except Exception as exc:
+            actions.append(Action(
+                kind="inifix", rule="INI-CLEAN", title="INI 解析错误",
+                detail=f"INI {ini_path.name} 解析失败: {exc}", files=[rel], severity="warn",
+            ))
+
+
+def _disable_duplicate_ini(ini_path: Path, action: Action, mod_root: Path) -> None:
+    """禁用重复的 INI 文件：改名为 DISABLED_ 前缀（可一键回滚/启用）。"""
+    new_name = f"DISABLED_{ini_path.name}"
+    new_path = ini_path.parent / new_name
+    if new_path.exists():
+        # 目标已存在：若内容一致直接删除重复件（已备份），否则跳过
+        try:
+            if _norm_text(read_text(new_path)) == _norm_text(read_text(ini_path)):
+                ini_path.unlink()
+                return
+        except OSError:
+            pass
+        action.error = f"目标文件 {new_name} 已存在，跳过禁用"
+        action.applied = False
+        return
+    ini_path.rename(new_path)
+
+
+def _clean_ini(ini, ini_path: Path, action: Action) -> bool:
+    """保留接口：目前所有 INI-CLEAN 均为提示项，不做破坏性自动清理。"""
+    return False

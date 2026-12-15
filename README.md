@@ -1,0 +1,172 @@
+# ModMaster · 原神 Mod 智能修复大师
+
+<p align="center">
+  <img src="assets/icon.png" width="132" alt="ModMaster 图标">
+</p>
+
+> 只需一个软件解决一切：把 mod 拖进来，自动修复 + 一键导入 + 一键扫描修复全部，防撕裂、防变绿。
+
+本应用面向 **原神 7.2 + GIMI（3DMigoto）** 的 mod 管理：旧哈希自动映射、顶点/IB 结构修复（人物撕裂）、
+INI 智能编辑（冲突/旧写法）、ORFix 材质修复（人物变绿）全部自动完成，并附带启用/禁用、备份回滚、
+INI 可视化编辑、角色查重（一个角色一份 Mod）、生效检测、启动游戏与 F10 重载。
+
+![主界面](assets/screenshots/main.png)
+
+<p align="center">
+  <img src="assets/screenshots/duplicates.png" width="49%" alt="角色查重页签">
+  <img src="assets/screenshots/effective.png" width="49%" alt="生效检测页签">
+</p>
+
+---
+
+## 一、下载与安装
+
+1. **获取代码**：`git clone https://github.com/lazofvwupb-crypto/ModMaster.git`，或在 [Releases](https://github.com/lazofvwupb-crypto/ModMaster/releases) 下载 `ModMaster-v1.1.0.zip` 解压。
+2. **环境**：Windows 10/11 + Python 3.11（自带 tkinter）。默认游戏路径按 `D:\GenshinPS\...` 约定，可在 `modmaster/config.py` 或环境变量中修改（见下方 FAQ）。
+3. **可选依赖**：`pip install -r requirements.txt`（`tkinterdnd2` 启用拖拽；`psutil` 作进程检测兜底）。不装也能运行，拖拽不可用时用按钮选择文件。
+4. **启动**：双击 `启动Mod大师.bat`，或命令行 `pythonw app.py`。
+
+> 说明：本仓库不包含任何游戏本体、Mod 文件或游戏资源；`vendor\` 下为离线修复引擎/映射数据副本（见文末说明）。
+
+---
+
+## 二、怎么用（3 步）
+
+1. **打开**：双击桌面「ModMaster 原神Mod智能修复」或 `启动Mod大师.bat`。
+2. **导入 / 修复**：
+   - 把 mod 压缩包（zip）、文件夹、或 `.ini` **直接拖进窗口**；或点左侧「📦 选择 mod 文件 / 📁 选择文件夹」。
+   - 已安装的 mod：点左侧「⚡ 一键扫描并修复全部」或选中某个 Mod 点「🔧 修复此 Mod」。
+3. **进游戏**：切回游戏按 **F10** 重载（或点右上角「🔄 F10 重载」；没开游戏就点「🚀 启动游戏」）。
+
+> 推荐流程：先「🔍 一键扫描全部」看问题清单 → 再「⚡ 一键扫描并修复全部」→ 切回游戏 F10。
+
+---
+
+## 三、功能清单
+
+| 功能 | 说明 |
+|---|---|
+| 一键扫描并修复全部 | 按 哈希 → 撕裂结构 → INI 智能编辑 → ORFix 顺序处理 Mods 下全部 mod，自动备份、写报告 |
+| 一键扫描全部 | 只读检查，列出每个 mod 的待修项与需注意项（不改文件） |
+| 一键导入 | 拖拽/选择 zip、7z/rar（需系统有 7-Zip/WinRAR）、文件夹、.ini；自动解压、定位单模/多模、修复、安装到 `GIMI\Mods` |
+| 同名 mod 处理 | 弹窗选择：覆盖旧版（旧版移入 `Mods\_backups`）/ 保留两个（自动改名）/ 跳过 |
+| 角色查重（一个角色一份 Mod） | 按文件夹名 + INI 内容识别每个 Mod 的角色/模型；列出同角色重复组，冲突组（同时启用 ≥2 份）标 ⚠ 并在主列表标「⚠同角色」；可在「🧬 角色查重」页签选中后一键**禁用/启用**或**删除所选**（删除 = 整个 Mod 移入 `Mods\_backups\deleted_<名字>_<时间>\`，可恢复） |
+| 导入查重弹窗 | 导入的 Mod 与已安装 Mod 同角色/同模型时，弹窗列出现有 Mod（默认勾选），选择：**删除勾选的旧 Mod 并导入新 Mod** / **暂不导入（保留现有）** / 仍然导入（两份都保留）；多模压缩包会整体先拦下，不安装任何一个 |
+| 生效检测 | 「✅ 生效检测」页签读取 GIMI 的 `d3d11_log.txt`，逐 Mod 判断：✅ 生效 / ❌ 未加载 / ⏳ 待重启验证（启动后改过 INI）/ ⏸ 已禁用 / — 无日志；显示日志会话时间与加载依据 |
+| 智能哈希修复 | 4.1 / 4.3 / 4.4–4.7 / 5.4 / 7.2 旧哈希 → 7.2 映射；4.1 角色同步重映射 Blend 顶点组；`old_draw_vb` 冲突处理 |
+| 撕裂修复（结构） | 补全 `VertexLimitRaise` 的 `override_vertex_count` / `override_byte_stride`；检查 Position/Blend/Texcoord/IB 缺失、stride 与顶点数一致性、`draw` 超顶点上限、`handling = skip` 缺失等 |
+| INI 智能编辑 | 同一 mod 多个活动 INI 抢同一模型 hash → 保留主 INI、其余改名加 `DISABLED` 前缀并备份；检测旧贴图槽位 / 旧 AGMG / ShaderRegex 写法、重复 section 等 |
+| 防变绿（ORFix） | 规范化旧版贴图绑定到 7.2 约定（`ps-t0`=NormalMap、`ps-t1`=Diffuse、`ps-t2`=LightMap）；补 `run = CommandList\global\ORFix\ORFix`；调用内置 ORFix 引擎修复材质；缺法线时生成合法平法线 DDS |
+| 启用 / 禁用 | 选中 Mod 一键禁用（活动 INI 改名加前缀并记录）或启用；不影响回滚 |
+| 回滚 / 撤销导入 | 单个 Mod「↩ 回滚 / 撤销导入」：修复过的 Mod 还原文件并移除修复时新建的平法线等；导入的 Mod 则撤销导入——整个 Mod 移入 `Mods\_backups`（不删文件），导入时覆盖的旧版本自动恢复；「↩ 备份与回滚」查看全部历史备份 |
+| INI 编辑器 | 可视化编辑 mod 的 INI，保存前自动备份，可恢复最近备份 |
+| 报告 | 每次修复/导入生成 Markdown + JSON 报告（`reports\` 目录），含前后对比、每项修复的规则/说明/文件 |
+| 启动与重载 | 一键启动 GIMI Loader + 原神；F10 向游戏窗口发送重载；顶栏显示游戏运行状态 |
+
+---
+
+## 四、智能修复原理（为什么不会再撕裂 / 变绿）
+
+修复按以下顺序执行，每一步都先备份再改、并记录报告：
+
+1. **哈希（`hashfix.py`）**
+   - 内置 4.1–7.2 的旧→新哈希映射表（基于 ModFixer/GIFix 数据），把旧 mod 的 `hash =` 全部替换为 7.2 新哈希；
+   - 4.1 时代角色额外重映射 Blender/Blend 顶点组；处理 `draw_vb` 与新哈希撞车；
+   - 已映射过的 7.2 新哈希原样保留，不重复修改（幂等）。
+   - 不认识的旧哈希会标 ⚠️ 警告，不会瞎改。
+2. **撕裂结构（`structure.py`）**
+   - 根据 Position/Blend buffer 文件大小与 stride 计算顶点数，补齐 `[TextureOverride*VertexLimitRaise]` 中的 `override_vertex_count`、`override_byte_stride`；
+   - 检查缓冲/IB 文件缺失、stride 与文件大小不整除、`draw > 26779` 却无 VLR、IB `handling = skip` 缺失、`vb0/vb1/ib` 引用未定义资源等，能补的自动补，不能补的标警告并给中文建议；
+   - 这是"人物撕裂 / 变成一团线"的首要原因。
+3. **INI 智能编辑（`inifixes.py`）**
+   - 扫描一个 mod 内所有 `.ini`：同一模型 hash 被多个活动 INI 同时覆盖 → 只保留主 INI（优先合并/主命名的），其余改名为 `DISABLED_*.ini`（可一键回滚/启用），避免 GIMI 加载顺序不确定导致模型互相覆盖撕裂；
+   - 规范化贴图槽位（防变绿关键：`ps-t0` 法线、`ps-t1` 漫反射、`ps-t2` 光照图），迁移旧槽位写法；
+   - 检测 `ShaderRegex`/旧 `AGMG` 着色器覆盖、重复 section 等，能自动改的改，其余标警告。
+4. **ORFix / 变绿（`orfix_bridge.py`）**
+   - 调用内置 ORFix Repair V5.1.2 引擎 `preview` 预览 → 备份后 `normal` 实际修复；ORFix 生成的 `ORFixRepair_*` 报告与自带 `.bak` 统一收进 `backups\<名字>_<时间>\_orfix_meta\`，`Mods` 目录保持干净（预览产物直接清理）；
+   - 若 ORFix 不适用（如无历史版本记录）但模型缺法线贴图，自动生成最小合法平法线 DDS（4x4 未压缩 DDS，平坦法线），避免材质发绿；
+   - 全程失败不阻塞，最多给出警告。
+
+最终效果：单模 / 多模导入后自动走完以上四步，安装进 `GIMI\Mods`，切回游戏 F10 即可；若仍异常，
+报告里会明确写 ⚠️ 需注意项（例如哈希不在映射表、极端旧模型需换 7.2 版）。
+
+---
+
+## 五、安全、备份与回滚
+
+- 所有修改前把将被改的文件复制到 `backups\<名字>_<时间>\`（含 `manifest.json`，记录改动/新建文件；ORFix 审计产物在 `_orfix_meta\`）；
+- 覆盖安装时旧 mod 目录移入 `GIMI\Mods\_backups\`；
+- 回滚（修复过的 Mod）= 还原备份文件 + 删除修复时新建的文件（平法线等）；回滚（导入的 Mod）= 撤销导入：整个 Mod 移入 `GIMI\Mods\_backups\`（不会删除文件），若导入时覆盖了旧版本会同时恢复旧版本；每次导入/修复都会写回滚清单，即使 0 修复也能撤销导入；
+- 修复后再回滚的优先级：以该 Mod 最近一次操作为准（先回滚修复，再回滚导入）；
+- 每次修复/导入写报告到 `reports\`（Markdown + JSON）；
+- 导入文件夹源时先复制到 `work\` 再修，**不会改动你的原始文件夹**；
+- 不修改系统配置、不联网（ORFix 离线引擎内置）。
+
+---
+
+## 六、目录结构
+
+```
+D:\GenshinPS\ModMaster\
+├─ app.py                  # 桌面应用入口（tkinter）
+├─ 启动Mod大师.bat          # 双击启动（pythonw 无控制台）
+├─ assets\                 # 应用图标（icon.ico / icon.png）与界面截图
+├─ modmaster\
+│  ├─ config.py            # 路径与设置
+│  ├─ models.py            # Action / ImportResult 数据模型
+│  ├─ fsutil.py            # 读写、备份、还原
+│  ├─ inifile.py           # INI 解析/写回
+│  ├─ scanner.py           # mod 发现、活动/禁用 INI 遍历
+│  ├─ pipeline.py          # 修复流水线、导入、回滚、报告
+│  ├─ hashfix.py           # 哈希修复（7.2 映射）
+│  ├─ structure.py         # 撕裂/顶点/资源结构修复
+│  ├─ inifixes.py          # INI 智能编辑/冲突/槽位
+│  ├─ orfix_bridge.py      # ORFix 材质修复桥 + 平法线
+│  ├─ importer.py          # 解压 / 多模定位 / 安装 / 冲突
+│  ├─ game.py              # 启动游戏 / F10 重载 / 状态
+│  ├─ chars.py             # 角色识别 / 同角色·同模型查重
+│  ├─ effective.py         # 生效检测（解析 d3d11_log.txt）
+│  └─ dnd.py               # 拖拽支持（tkinterdnd2 可选）
+├─ vendor\gifix\           # GIFixVersion72.py（7.2 映射数据源）
+├─ vendor\orfix\           # ORFix Repair V5.1.2 引擎副本
+├─ tests\                  # 各模块单测 + 真实样本端到端验证
+├─ backups\  work\  reports\   # 运行期生成，已 .gitignore
+```
+
+---
+
+## 七、命令行自测
+
+```powershell
+$py = 'python'   # 或你本机的 Python 3.11 解释器
+# 全部单测（85 项；都在临时目录运行，不碰真实 GIMI\Mods）
+& $py -m unittest discover -s tests -p 'test_*.py'
+# 真实样本端到端（需要把测试 mod zip 放到 D:\GenshinPS\mods-inbox 并改 verify_samples.py 里的 INBOX）
+& $py tests\verify_samples.py
+```
+
+---
+
+## 八、已知限制 / FAQ
+
+- **7z/rar**：本机没装 7-Zip/WinRAR 时会提示失败，请转成 zip 或解压后拖文件夹。
+- **极旧模型**：4.1 之前、哈希不在映射表里的角色/模组，工具不会乱改，会标 ⚠️；建议换 7.2 版。
+- **变绿**：确认已 F10 重载、mod 已启用；若报告提示残留旧 ShaderRegex/AGMG 覆盖，需手动删掉对应旧 shader 配置。
+- **多 mod 抢同一角色**：主列表会标「⚠同角色」，到「🧬 角色查重」页签一键禁用或删除多余的那份即可；导入同角色 Mod 时也会弹窗让你选择删除旧版 / 暂不导入。
+- **ORFix**：对没有历史备份记录的 mod 可能只给出少量修复项，这是引擎行为，不是失败。
+- 路径可用环境变量覆盖：`MODMASTER_MODS_DIR`、`MODMASTER_GAME_DIR`、`MODMASTER_GIMI_DIR`、`MODMASTER_FPS_DIR`、`MODMASTER_LAUNCH_SCRIPT`。
+
+---
+
+## 九、版本
+
+- v1.0.0（2026-12-15）：首个完整版（哈希 / 撕裂结构 / INI 智能编辑 / ORFix 变绿 / 平法线 / 拖拽与一键导入 / 一键扫描修复 / 启停 / 回滚 / INI 编辑器 / 报告 / 启动与 F10）。
+- v1.1.0（2026-12-15）：新增**角色查重 / 一个角色一份 Mod**（导入查重弹窗：删除旧版 / 暂不导入 / 仍导入；查重页签一键禁用或删除所选，删除移入 `_backups` 可恢复）与**生效检测**（读 `d3d11_log.txt` 判断是否生效、待重启验证）；启用新图标（窗口/任务栏/桌面快捷方式/标题栏），开源发布到 GitHub。
+
+---
+
+## 说明与致谢
+
+- 本项目为个人本地 Mod 管理工具，仅供学习与个人使用；请勿用于商业用途或传播游戏资源。
+- `vendor\gifix\GIFixVersion72.py`（旧→新哈希映射数据）与 `vendor\orfix\`（ORFix Repair V5.1.2 引擎副本）来自本机已有工具，版权归各自原作者所有，随附仅用于离线运行；如不需要可删除对应目录（哈希/ORFix 相关功能会降级并给出提示）。
+- 图标与界面截图由项目作者提供并随仓库发布。
