@@ -365,11 +365,14 @@ ps-t0 = ResourceKleeFaceHeadDiffuse.0
         self.assertTrue(any(a.rule == "ORFIX-MISS" and a.applied for a in applied))
         text = read_text(self.mod_root / "merged.ini")
         self.assertEqual(text.count(NNFIX), 1)
-        # 补在 endif 之后（不在 if 分支里）
+        # 分支内就地补：在最后一条 ps-t 之后、endif 之前（保持分支缩进）
         lines = text.splitlines()
         idx_nnf = next(i for i, l in enumerate(lines) if NNFIX in l)
         idx_endif = next(i for i, l in enumerate(lines) if l.strip() == "endif")
-        self.assertGreater(idx_nnf, idx_endif)
+        idx_t2 = next(i for i, l in enumerate(lines) if "ShadowRamp" in l)
+        self.assertLess(idx_t2, idx_nnf)
+        self.assertLess(idx_nnf, idx_endif)
+        self.assertEqual(lines[idx_nnf], "\t" + NNFIX)
         self.assertIn("ps-t2 = ResourceKleeHeadShadowRamp.0", text)
         # 不往 face 段加
         face_part = text.split("[CommandListKleeFaceHeadDiffuse]")[1]
@@ -432,14 +435,16 @@ ps-t0 = ResourceNaviaFaceHeadDiffuse.0
         self.assertNotIn("NNFix", actions[0].title)
         self.apply()
         text = read_text(self.mod_root / "navia.ini")
-        self.assertEqual(text.count(ORFIX), 1)
         self.assertNotIn(NNFIX, text)
-        # 插在 endif 之后、face 段之前
+        # 每个分支各自补一条（都在 face 段之前；在各自最后一条 ps-t 之后）
         lines = text.splitlines()
-        i_run = next(i for i, l in enumerate(lines) if l.strip() == ORFIX)
         i_face = next(i for i, l in enumerate(lines) if l.strip() == "[CommandListNaviaFaceHeadDiffuse]")
-        self.assertLess(i_run, i_face)
-        self.assertGreater(i_run, next(i for i, l in enumerate(lines) if l.strip() == "endif"))
+        run_rows = [i for i, l in enumerate(lines) if l.strip() == ORFIX]
+        self.assertEqual(len(run_rows), 2)
+        self.assertTrue(all(i < i_face for i in run_rows))
+        self.assertTrue(lines[run_rows[0] - 1].strip().startswith("ps-t2 = ResourceNaviaHeadLightMap.0"))
+        self.assertTrue(lines[run_rows[1] - 1].strip().startswith("ps-t2 = ResourceNaviaHeadLightMap.1"))
+        self.assertEqual([a for a in self.plan() if a.rule == "ORFIX-MISS" and a.severity == "fix"], [])
 
     def test_existing_orfix_nnfix_settextures_skipped(self):
         self.write_lib()
@@ -530,6 +535,171 @@ ps-t1 = ResourceXxxHeadNormalMap.0
         text = read_text(p)
         self.assertIn("\t" + NNFIX, text)
 
+
+
+    def test_multi_branch_mixed_styles_each_branch_fixed(self):
+        # 类似新导入的多形态包：同一段里「纯绑定」分支与「已自带 ORFix + draw」分支混排，
+        # 必须把纯绑定分支也补满，否则切到对应形态时 ORFix 没执行 → 发绿。
+        self.write_lib()
+        self.write("nahida.ini", f"""[TextureOverrideNahidaHead]
+hash = 9b13c166
+match_first_index = 0
+run = CommandListNahidaHead
+
+[CommandListNahidaHead]
+if $swapvar == 0
+\tib = ResourceNahidaHeadIB.0
+\tps-t0 = ResourceNahidaHeadNormalMap.0
+\tps-t1 = ResourceNahidaHeadDiffuse.0
+\tps-t2 = ResourceNahidaHeadLightMap.0
+else if $swapvar == 1
+\tib = ResourceNahidaHeadIB.1
+\tps-t0 = ResourceNahidaHeadNormalMap.1
+\tps-t1 = ResourceNahidaHeadDiffuse.1
+\tps-t2 = ResourceNahidaHeadLightMap.1
+else if $swapvar == 2
+\tib = ResourceNahidaHeadIB.2
+\tps-t0 = ResourceNahidaHeadNormalMap.2
+\tps-t1 = ResourceNahidaHeadDiffuse.2
+\tps-t2 = ResourceNahidaHeadLightMap.2
+\tps-t69 = null
+\t{ORFIX}
+\tdrawindexed = 924, 31359, 0
+endif
+""")
+        actions = [a for a in self.plan() if a.rule == "ORFIX-MISS"]
+        self.assertEqual(len(actions), 1)
+        self.apply()
+        text = read_text(self.mod_root / "nahida.ini")
+        lines = text.splitlines()
+        rows = [i for i, l in enumerate(lines) if l.strip() == ORFIX]
+        self.assertEqual(len(rows), 3)
+        # 分支 0/1 各补在 ps-t2 之后
+        self.assertTrue(lines[rows[0] - 1].strip().startswith("ps-t2 = ResourceNahidaHeadLightMap.0"))
+        self.assertTrue(lines[rows[1] - 1].strip().startswith("ps-t2 = ResourceNahidaHeadLightMap.1"))
+        self.assertEqual(lines[rows[1] + 1].strip(), "else if $swapvar == 2")
+        # 分支 2 原有 ORFix 不动、不重复
+        self.assertEqual(lines[rows[2] - 1].strip(), "ps-t69 = null")
+        self.assertEqual(lines[rows[2] + 1].strip(), "drawindexed = 924, 31359, 0")
+        # 幂等
+        self.assertEqual([a for a in self.plan() if a.rule == "ORFIX-MISS" and a.severity == "fix"], [])
+
+    def test_tail_orfix_with_branch_run_and_tail_removed(self):
+        # 类似 BB 段：纯绑分支 + 带 run CommandList 的分支 + endif 后尾巴 ORFix
+        # → 每个分支内就地补（在 run 之前），并删掉顶层尾巴（否则二次调用把槽位对调回去）
+        self.write_lib()
+        self.write("bb.ini", f"""[TextureOverrideNahidaBB]
+hash = 9b13c166
+match_first_index = 0
+run = CommandListNahidaBB
+
+[CommandListNahidaBB]
+if $swapvar == 0
+\tib = ResourceNahidaBBIB.0
+\tps-t0 = ResourceNahidaBBNormalMap.0
+\tps-t1 = ResourceNahidaBBDiffuse.0
+\tps-t2 = ResourceNahidaBBLightMap.0
+\trun = CustomShaderTransparency
+else if $swapvar == 1
+\tib = ResourceNahidaBBIB.1
+\tps-t0 = ResourceNahidaBBNormalMap.1
+\tps-t1 = ResourceNahidaBBDiffuse.1
+\tps-t2 = ResourceNahidaBBLightMap.1
+endif
+{ORFIX}
+""")
+        actions = [a for a in self.plan() if a.rule == "ORFIX-MISS"]
+        self.assertEqual(len(actions), 1)
+        self.apply()
+        text = read_text(self.mod_root / "bb.ini")
+        lines = text.splitlines()
+        rows = [i for i, l in enumerate(lines) if l.strip() == ORFIX]
+        self.assertEqual(len(rows), 2)
+        # 分支 0：ORFix 在 run = CustomShaderTransparency 之前
+        self.assertEqual(lines[rows[0] + 1].strip(), "run = CustomShaderTransparency")
+        self.assertTrue(lines[rows[0] - 1].strip().startswith("ps-t2 = ResourceNahidaBBLightMap.0"))
+        # 分支 1：ORFix 在 ps-t2 之后、endif 之前
+        self.assertTrue(lines[rows[1] - 1].strip().startswith("ps-t2 = ResourceNahidaBBLightMap.1"))
+        self.assertEqual(lines[rows[1] + 1].strip(), "endif")
+        # 顶层尾巴被删除（两行里不再有 ORFix 尾巴）
+        self.assertNotIn(ORFIX, [l.strip() for l in lines[-1:]])
+        # 幂等
+        self.assertEqual([a for a in self.plan() if a.rule == "ORFIX-MISS" and a.severity == "fix"], [])
+
+    def test_tail_orfix_on_bind_only_branches_preserved(self):
+        # Klee / fnn 型：分支只绑 ps-t，draw 由 IB CommandList 出，ORFix 放在 endif 之后 → 保持不动
+        self.write_lib()
+        self.write("klee.ini", f"""[TextureOverrideKleeHead]
+hash = 073c71f5
+match_first_index = 0
+run = CommandListKleeHead
+
+[TextureOverrideKleeIB]
+hash = 073c71f5
+run = CommandListKleeIB
+
+[CommandListKleeHead]
+if $swapvar == 0
+\tib = ResourceKleeHeadIB.0
+\tps-t0 = ResourceKleeHeadDiffuse.0
+\tps-t1 = ResourceKleeHeadLightMap.0
+else if $swapvar == 1
+\tib = ResourceKleeHeadIB.1
+\tps-t0 = ResourceKleeHeadDiffuse.1
+\tps-t1 = ResourceKleeHeadLightMap.1
+endif
+{NNFIX}
+
+[CommandListKleeIB]
+if $swapvar == 0
+\thandling = skip
+\tdrawindexed = auto
+endif
+""")
+        self.assertEqual([a for a in self.plan() if a.rule == "ORFIX-MISS"], [])
+        before = read_text(self.mod_root / "klee.ini")
+        self.apply()
+        self.assertEqual(read_text(self.mod_root / "klee.ini"), before)
+
+    def test_inline_ps_only_override_inside_if_gets_nnfix(self):
+        # 内联覆盖只绑定（不 draw），包在 if 里，draw 由 IB 覆盖出 → 在 if 分支内、最后一条 ps-t 之后补 NNFix
+        self.write_lib()
+        self.write("water.ini", """[TextureOverrideWaterBladeHead]
+hash = 15538e6d
+match_first_index = 0
+if $foulLegacy == 1
+\tib = ResourceWaterBladeHeadIB
+\tps-t0 = ResourceWaterBladeHeadDiffuse
+\tps-t1 = ResourceWaterBladeHeadLightMap
+endif
+""")
+        actions = [a for a in self.plan() if a.rule == "ORFIX-MISS"]
+        self.assertEqual(len(actions), 1)
+        self.assertIn("NNFix", actions[0].title)
+        self.apply()
+        lines = read_text(self.mod_root / "water.ini").splitlines()
+        rows = [i for i, l in enumerate(lines) if l.strip() == NNFIX]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(lines[rows[0] - 1].strip(), "ps-t1 = ResourceWaterBladeHeadLightMap")
+        self.assertEqual(lines[rows[0] + 1].strip(), "endif")
+        self.assertEqual(lines[rows[0]], "\t" + NNFIX)
+        self.assertEqual([a for a in self.plan() if a.rule == "ORFIX-MISS" and a.severity == "fix"], [])
+
+    def test_inline_override_with_foreign_run_not_flagged(self):
+        # 效应节：ps-t 绑定 + ib + run = CommandList\TexFx\T.0（外部命令）→ 不自动补
+        self.write_lib()
+        self.write("halo.ini", """[TextureOverrideJinniHead]
+hash = abcdef01
+if $active == 1
+\tib = ResourceJinniHeadIB
+\tps-t0 = ResourceJinniHeadDiffuse
+\tps-t1 = ResourceJinniHeadLightMap
+\tps-t70 = ResourceJinniHeadOutline
+\trun = CommandList\\TexFx\\T.0
+endif
+""")
+        actions = [a for a in self.plan() if a.rule == "ORFIX-MISS"]
+        self.assertEqual(actions, [])
 
     def test_commandlist_already_covered_by_override_not_double_added(self):
         # 类似 ImmersiveTartaglia：TextureOverride 里已经写了 run = ...\NNFix，

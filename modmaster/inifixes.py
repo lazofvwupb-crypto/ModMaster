@@ -41,6 +41,12 @@ _DRAW_LINE_RE = re.compile(r"^\s*(drawindexed|drawindexedinstanced|draw)\b", re.
 _LIBRARY_STEMS = {"orfix", "orfixapi", "region", "offset", "buffervalues"}
 _ORFIX_NAMESPACE_RE = re.compile(r"^\s*namespace\s*=\s*global\\orfix\s*$", re.IGNORECASE | re.MULTILINE)
 _ORFIX_LIB_DECL_RE = re.compile(r"^\s*namespace\s*=", re.IGNORECASE | re.MULTILINE)
+_IF_HEAD_RE = re.compile(r"^\s*if\b", re.IGNORECASE)
+_ELSEIF_HEAD_RE = re.compile(r"^\s*else\s+if\b", re.IGNORECASE)
+_ELSE_HEAD_RE = re.compile(r"^\s*else\b", re.IGNORECASE)
+_ENDIF_HEAD_RE = re.compile(r"^\s*endif\b", re.IGNORECASE)
+_RUN_ANY_RE = re.compile(r"^\s*run\s*=\s*\S", re.IGNORECASE)
+_IB_BIND_RE = re.compile(r"^\s*(?:ib|vb0|vb1)\s*=", re.IGNORECASE | re.MULTILINE)
 
 
 # ---------------------------------------------------------------------------
@@ -467,53 +473,192 @@ def _fixed_command_list_refs(ini) -> set:
     return names
 
 
-def _orfix_plan_for_section(ini, section) -> Optional[str]:
-    """单个 section 是否需要补 ORFix / NNFix；返回 "ORFix"/"NNFix" 或 None。"""
+def _section_units(ini, section) -> List[Tuple[str, int, int]]:
+    """把 section 拆成顶层单元：(kind, start, end) 半开区间。
+
+    - ("branch", start, end)：一个顶层 if / else if / else 分支；分支体为 start+1 .. end-1
+      （start 是分支头行，end 是下一个分支头或 endif 行；end 为 section 末尾时分支体同）。
+    - ("flat", start, end)：分支之外的顶层连续行；内容为 start .. end-1。
+    嵌套 if（深度 > 1）的 else/endif 不切分单元，只做深度计数。
+    """
+    end = min(section.end_index, len(ini.lines))
+    units: List[Tuple[str, int, int]] = []
+    depth = 0
+    cur_branch: Optional[list] = None
+    cur_flat: Optional[list] = None
+
+    def _close_branch(up_to: int) -> None:
+        nonlocal cur_branch
+        if cur_branch is not None:
+            units.append(("branch", cur_branch[0], up_to))
+            cur_branch = None
+
+    def _close_flat(up_to: int) -> None:
+        nonlocal cur_flat
+        if cur_flat is not None:
+            units.append(("flat", cur_flat[0], up_to))
+            cur_flat = None
+
+    i = section.header_index + 1
+    while i < end:
+        raw = ini.lines[i]
+        st = raw.strip()
+        if not st or st.startswith(";") or st.startswith("#"):
+            i += 1
+            continue
+        if _ENDIF_HEAD_RE.match(st):
+            if depth > 0:
+                depth -= 1
+            if depth == 0 and cur_branch is not None:
+                _close_branch(i)
+            i += 1
+            continue
+        if _ELSEIF_HEAD_RE.match(st) or _ELSE_HEAD_RE.match(st):
+            if depth == 1 and cur_branch is not None:
+                _close_branch(i)
+                cur_branch = [i]
+            i += 1
+            continue
+        if _IF_HEAD_RE.match(st):
+            if depth == 0:
+                _close_flat(i)
+                cur_branch = [i]
+            depth += 1
+            i += 1
+            continue
+        if depth == 0:
+            _close_branch(i)
+            if cur_flat is None:
+                cur_flat = [i]
+        i += 1
+    if depth > 0:
+        _close_branch(end)
+    _close_flat(end)
+    return units
+
+
+def _unit_orfix_action(ini, start: int, end: int) -> Optional[Tuple[str, int, str, bool]]:
+    """判断一个分支/顶层单元对 ORFix 的需求。
+
+    返回 None（单元内没有 ps-t 绑定，无需处理），或：
+      ("covered", -1, "", False)：最后一个 ps-t 之后已经有 ORFix / NNFix；
+      ("insert", 行号, 缩进, has_action)：需要在 行号 前插入；has_action 表示之后是否紧跟
+      绘制/其它 run（True：必须就地插在动作前；False：纯绑定分支，可被 section 末尾的 ORFix 覆盖）。
+    """
+    last_bind = None
+    for idx in range(start, end):
+        raw = ini.lines[idx]
+        st = raw.strip()
+        if not st or st.startswith(";") or st.startswith("#"):
+            continue
+        if _PS_T_RE.match(raw):
+            last_bind = idx
+    if last_bind is None:
+        return None
+    for idx in range(last_bind + 1, end):
+        raw = ini.lines[idx]
+        st = raw.strip()
+        if not st or st.startswith(";") or st.startswith("#"):
+            continue
+        if _ORFIX_RUN_RE.search(raw):
+            return ("covered", -1, "", False)
+        if _DRAW_LINE_RE.match(raw) or _RUN_ANY_RE.match(raw):
+            indent = raw[:len(raw) - len(raw.lstrip())]
+            return ("insert", idx, indent, True)
+    raw = ini.lines[last_bind]
+    indent = raw[:len(raw) - len(raw.lstrip())]
+    return ("insert", last_bind + 1, indent, False)
+
+
+def _orfix_plan_section(ini, section, kind: str) -> Tuple[List[Tuple[int, str]], List[int]]:
+    """计算一个 section 的 ORFix 插入/删除计划，返回 (inserts, removals)。
+
+    inserts: [(行号, 完整行文本)]，位置基于当前 ini.lines；
+    removals: 需要删除的多余顶层 ORFix 行号（分支内已逐分支补、顶层尾巴反而会二次调用时）。
+
+    单分支结构保持原行为（在 draw 之前插）；多分支按「每个分支各自补」：
+    分支只绑定不绘制时允许沿用 section 末尾的尾巴（如 Klee / fnn / Dress 型）；
+    分支内自行绘制或调用其它 CommandList 时必须在分支内就地补（Nahida / Barbara 型），
+    并把顶层尾巴删掉，避免画完再对调一次槽位。
+    """
+    run_line = NNFIX_RUN_LINE if kind == "NNFix" else ORFIX_RUN_LINE
+    units = _section_units(ini, section)
+    has_branch = any(k == "branch" for k, _s, _e in units)
+    top_orfix: List[int] = []
+    if has_branch:
+        for k, s, e in units:
+            if k != "flat":
+                continue
+            for idx in range(s, e):
+                if _ORFIX_RUN_RE.search(ini.lines[idx]):
+                    top_orfix.append(idx)
+    branch_units: List[Tuple[str, int, str, bool]] = []
+    flat_need: List[Tuple[int, str]] = []
+    for k, s, e in units:
+        act = _unit_orfix_action(ini, s, e)
+        if act is None:
+            continue
+        status, idx, indent, has_action = act
+        if k == "branch":
+            branch_units.append(act)
+        elif status == "insert":
+            flat_need.append((idx, indent + run_line))
+    # 分支都只绑定不绘制 + 顶层已有 ORFix 尾巴 → 现状等价可用，保持不动
+    tail_ok = (
+        bool(top_orfix)
+        and not flat_need
+        and all(a[0] == "insert" and not a[3] for a in branch_units)
+    )
+    if tail_ok:
+        return [], []
+    need = list(flat_need)
+    for status, idx, indent, _ha in branch_units:
+        if status == "insert":
+            need.append((idx, indent + run_line))
+    removals = list(top_orfix) if has_branch else []
+    need.sort(key=lambda x: x[0])
+    return need, removals
+
+
+def _orfix_plan_for_section(ini, section) -> Optional[dict]:
+    """单个 section 的 ORFix / NNFix 修复计划；None 表示无需处理。
+
+    返回 {"kind": "ORFix"|"NNFix", "inserts": [(行号, 文本)], "removals": [行号]}。
+    """
     if _is_face_section(section):
         return None  # 官方说明：face 段绝不能加 ORFix/NNFix（会变白脸）
-    body = "\n".join(ini.lines[section.header_index + 1:min(section.end_index, len(ini.lines))])
-    if _ORFIX_RUN_RE.search(body) or _GIMI_SETTEX_RE.search(body):
-        return None
+    end = min(section.end_index, len(ini.lines))
+    body = "\n".join(ini.lines[section.header_index + 1:end])
+    if _GIMI_SETTEX_RE.search(body):
+        return None  # 已由 GIMI SetTextures 负责贴图
     name_low = section.name.lower()
+    has_ib = bool(_IB_BIND_RE.search(body))
     if "commandlist" in name_low:
         short = name_low[len("commandlist"):] if name_low.startswith("commandlist") else ""
         if short and short in _fixed_command_list_refs(ini):
             return None  # 调用它的 TextureOverride 里已经补过 ORFix / NNFix，避免重复调用
-        if not re.search(r"^\s*(?:ib|vb0|vb1)\s*=", body, re.IGNORECASE | re.MULTILINE):
+        if not has_ib and not _DRAW_LINE_RE.search(body):
             return None
     elif not _DRAW_LINE_RE.search(body):
+        # 旧式「内联覆盖只绑定、由游戏原 draw 出图」：只在没有其它 run 调用时处理
+        # （带 run = CommandList\TexFx\... 之类外部 CommandList 的效应节不碰）
+        if not has_ib:
+            return None
+        foreign = [
+            ln for ln in body.splitlines()
+            if _RUN_ANY_RE.match(ln)
+            and not _ORFIX_RUN_RE.search(ln)
+            and not _GIMI_SETTEX_RE.search(ln)
+        ]
+        if foreign:
+            return None
+    kind = _orfix_layout(_all_slot_lines(ini, section))
+    if not kind:
         return None
-    return _orfix_layout(_all_slot_lines(ini, section))
-
-
-def _orfix_insert_plan(ini, section, kind: str) -> List[Tuple[int, str]]:
-    """计算插入位置：(行号, 完整行文本)。行号基于当前 ini.lines。"""
-    end = min(section.end_index, len(ini.lines))
-    run_line = NNFIX_RUN_LINE if kind == "NNFix" else ORFIX_RUN_LINE
-    inserts: List[Tuple[int, str]] = []
-    draw_rows: List[int] = []
-    for idx in range(section.header_index + 1, end):
-        if _DRAW_LINE_RE.match(ini.lines[idx]):
-            draw_rows.append(idx)
-    if draw_rows:
-        # 内联绘制（或 CommandList 内含 draw）：插在每个 draw 行之前，保持同一分支/缩进
-        for idx in draw_rows:
-            raw = ini.lines[idx]
-            indent = raw[:len(raw) - len(raw.lstrip())]
-            inserts.append((idx, indent + run_line))
-    else:
-        # 纯 CommandList（只绑 ib / ps-t）：追加到 section 最后一个非空行之后（endif 之后）
-        pos = end
-        while pos > section.header_index + 1 and not ini.lines[pos - 1].strip():
-            pos -= 1
-        indent = ""
-        if pos - 1 > section.header_index:
-            prev = ini.lines[pos - 1]
-            ps = prev.strip()
-            if ps and not ps.startswith((";", "#")):
-                indent = prev[:len(prev) - len(prev.lstrip())]
-        inserts.append((pos, indent + run_line))
-    return inserts
+    inserts, removals = _orfix_plan_section(ini, section, kind)
+    if not inserts and not removals:
+        return None
+    return {"kind": kind, "inserts": inserts, "removals": removals}
 
 
 def _check_orfix_missing(mod_root: Path, active_inis: List[Path], actions: List[Action]) -> None:
@@ -540,9 +685,10 @@ def _check_orfix_missing(mod_root: Path, active_inis: List[Path], actions: List[
             continue
         rel = rel_to(ini_path, mod_root)
         for section in ini.sections:
-            kind = _orfix_plan_for_section(ini, section)
-            if not kind:
+            plan_info = _orfix_plan_for_section(ini, section)
+            if not plan_info:
                 continue
+            kind = plan_info["kind"]
             line = NNFIX_RUN_LINE if kind == "NNFix" else ORFIX_RUN_LINE
             layout_desc = (
                 "旧版无 NormalMap 槽位（ps-t0=Diffuse / ps-t1=LightMap）"
@@ -556,7 +702,7 @@ def _check_orfix_missing(mod_root: Path, active_inis: List[Path], actions: List[
                 detail=(
                     f"{ini_path.name} 的 {section.name} 使用{layout_desc}，但没有 `run = CommandList\\global\\ORFix\\{kind}`。"
                     f"Genshin 6.1+ 贴图槽位变更后必须调用 ORFix/NNFix 才能正确对应槽位，否则角色会变绿/材质错位；"
-                    f"将补 `{line}`（face 段不补，幂等）"
+                    f"将补 `{line}`（多分支段落会逐分支补全；face 段不补，幂等）"
                 ),
                 files=[rel],
                 severity="fix",
@@ -566,7 +712,7 @@ def _check_orfix_missing(mod_root: Path, active_inis: List[Path], actions: List[
 
 
 def _fix_orfix_missing(ini, ini_path: Path, action: Action) -> bool:
-    """给 action 指向的 section 补 run = CommandList\\global\\ORFix\\ORFix|NNFix。"""
+    """给 action 指向的 section 按分支级计划补 ORFix / NNFix，并清理多余顶层尾巴。"""
     section_name = getattr(action, "section", "")
     target = None
     for sec in ini.sections:
@@ -575,12 +721,21 @@ def _fix_orfix_missing(ini, ini_path: Path, action: Action) -> bool:
             break
     if target is None:
         return False
-    kind = _orfix_plan_for_section(ini, target)
-    if not kind:
+    plan_info = _orfix_plan_for_section(ini, target)
+    if not plan_info:
         return False
-    inserts = _orfix_insert_plan(ini, target, kind)
-    for idx, text in sorted(inserts, key=lambda x: x[0], reverse=True):
-        ini.lines.insert(idx, text)
+    inserts = plan_info["inserts"]
+    removals = plan_info["removals"]
+    if not inserts and not removals:
+        return False
+    ops: List[Tuple[int, str, str]] = [(idx, "del", "") for idx in removals]
+    ops.extend((idx, "ins", text) for idx, text in inserts)
+    for idx, op, text in sorted(ops, key=lambda x: x[0], reverse=True):
+        if op == "del":
+            if idx < len(ini.lines) and _ORFIX_RUN_RE.search(ini.lines[idx]):
+                del ini.lines[idx]
+        else:
+            ini.lines.insert(idx, text)
     ini.save()
     return True
 

@@ -34,7 +34,7 @@ from modmaster import chars, config, effective, keybinds, pipeline, scanner
 from modmaster.models import ImportResult
 
 APP_TITLE = "ModMaster · 原神 Mod 智能修复大师"
-VERSION = "1.1.5"
+VERSION = "1.1.6"
 
 # ---- 配色 ----
 BG = "#0d1117"
@@ -537,7 +537,7 @@ class ModMasterApp:
         t.insert("end", "欢迎使用 ModMaster 👋\n", "h")
         t.insert("end", "只需一个软件：拖入 mod 或点「一键扫描并修复全部」，其余交给它。\n\n", "body")
         steps = [
-            ("① 智能恢复（防撕裂 / 防变绿）", "旧哈希自动映射到 7.2；补全 VertexLimitRaise 顶点数 / 步长；识别并禁用重复冲突 INI；重排贴图槽位并补 ORFix 材质修复，缺少法线时生成平法线。"),
+            ("① 智能恢复（防撕裂 / 防变绿）", "旧哈希自动映射到 7.2；补全 VertexLimitRaise 顶点数 / 步长；识别并禁用重复冲突 INI；重排贴图槽位并按分支补全 ORFix 材质修复，缺少法线时生成平法线。"),
             ("② 一键导入", "把 zip / 文件夹 / .ini 拖进窗口：自动解压 → 识别单模/多模 → 修复 → 安装到 GIMI\\Mods；重名时询问覆盖 / 保留两个 / 跳过；同角色 Mod 已存在时会弹窗让你选择：禁用旧 Mod 并导入新的（不删文件、可随时切回）/ 删除旧 Mod 并导入新的 / 暂不导入 / 仍然导入。"),
             ("③ 修复全部", "「一键扫描并修复全部」会依次处理已安装的所有 mod；每个 mod 修复前自动备份，可单独回滚。"),
             ("④ 进入游戏", "修复后切回游戏按 F10 重载；或用右上角「F10 重载」/「启动游戏」。个别仍异常的旧模型可回滚后按报告排查。"),
@@ -2031,7 +2031,7 @@ class ModMasterApp:
             ("body", "· 哈希修复：把旧版本哈希映射到 7.2（4.1/4.3/4.4-4.7/5.4/7.2 映射表；4.1 角色还会重映射 blend 顶点组）。\n"
                      "· 撕裂修复：补全/修正 VertexLimitRaise 的 override_vertex_count、override_byte_stride；检查 Position/Blend/Texcoord/IB 资源缺失与 stride 异常。\n"
                      "· INI 智能编辑：识别同一 Mod 里多个活动 INI 覆盖同一模型 hash 的冲突（保留主 INI、其余改名 DISABLED 并备份）；检测旧槽位/旧 AGMG 写法；重复 section 等。\n"
-                     "· 防变绿 / ORFix：把旧版贴图绑定规范化到 7.2 约定（ps-t0=NormalMap、ps-t1=Diffuse、ps-t2=LightMap），补 `run = CommandList\\global\\ORFix\\ORFix`；ORFix 材质修复；缺少法线时生成平法线。\n\n"),
+                     "· 防变绿 / ORFix：把旧版贴图绑定规范化到 7.2 约定（ps-t0=NormalMap、ps-t1=Diffuse、ps-t2=LightMap），补 `run = CommandList\\global\\ORFix\\ORFix`；多形态包（if / else 多分支）逐分支补全、并清理多余的总调用；ORFix 材质修复；缺少法线时生成平法线。\n\n"),
             ("info", "三、安全与回滚\n"),
             ("body", "· 修复前会把所有将被修改的文件备份到 backups\\<名字>_<时间>\\（含 manifest）；\n"
                      "· 「↩ 回滚 / 撤销导入」：修复过的 Mod 还原文件并移除本次新建的 ORFix 报告/平法线等；导入的 Mod 则撤销导入——整个 Mod 移入 Mods\\_backups（不删除文件，导入时覆盖的旧版本会恢复）；「↩ 备份与回滚」可看全部历史备份；\n"
