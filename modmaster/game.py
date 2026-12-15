@@ -19,7 +19,7 @@ def is_game_running() -> bool:
             ["tasklist", "/FI", "IMAGENAME eq GenshinImpact.exe", "/NH"],
             capture_output=True,
             text=True,
-            encoding='gbk',  # 中文系统输出可能是 GBK
+            encoding='gbk', errors='replace',  # 中文系统输出可能是 GBK
             check=False
         )
         
@@ -42,7 +42,7 @@ def is_loader_running() -> bool:
             ["tasklist", "/FI", "IMAGENAME eq 3DMigoto Loader.exe", "/NH"],
             capture_output=True,
             text=True,
-            encoding='gbk',
+            encoding='gbk', errors='replace',
             check=False
         )
         
@@ -89,7 +89,7 @@ def launch_game() -> Tuple[bool, str]:
             cmd,
             capture_output=True,
             text=True,
-            encoding='utf-8',
+            encoding='utf-8', errors='replace',
             timeout=120  # 120秒超时
         )
         
@@ -158,7 +158,7 @@ def _get_game_pid() -> int | None:
             ["tasklist", "/FI", "IMAGENAME eq GenshinImpact.exe", "/V", "/NH"],
             capture_output=True,
             text=True,
-            encoding='gbk',
+            encoding='gbk', errors='replace',
             check=False
         )
         

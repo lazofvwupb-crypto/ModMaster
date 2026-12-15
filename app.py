@@ -34,7 +34,7 @@ from modmaster import chars, config, effective, pipeline, scanner
 from modmaster.models import ImportResult
 
 APP_TITLE = "ModMaster · 原神 Mod 智能修复大师"
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 
 # ---- 配色 ----
 BG = "#0d1117"
@@ -297,7 +297,7 @@ class ModMasterApp:
         g.grid_columnconfigure(0, weight=1)
         g.grid_columnconfigure(1, weight=1)
 
-        foot = tk.Label(left, text="本机离线运行 · 修复前自动备份 · 不删除你的 mod 文件",
+        foot = tk.Label(left, text="本机离线运行 · 修复前自动备份 · 删除只移入 _backups 回收站",
                         bg=BG, fg="#5b6675", font=(FONT, 8))
         foot.grid(row=4, column=0, sticky="sw", pady=(4, 0))
         left.grid_rowconfigure(4, weight=1)
@@ -360,6 +360,7 @@ class ModMasterApp:
         ys.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
         self.tree.bind("<Double-1>", lambda e: self.on_scan_selected())
+        self.tree.bind("<Delete>", lambda e: self.on_delete_selected())
 
         # 选中 Mod 的操作条
         act = tk.Frame(rightc, bg=BG)
@@ -376,6 +377,8 @@ class ModMasterApp:
         self.btn_ini_sel.pack(side="left", padx=(0, 6))
         self.btn_open = self._btn(act, "📂 打开目录", self.on_open_selected_dir, kind="secondary", pady=6)
         self.btn_open.pack(side="left", padx=(0, 6))
+        self.btn_del = self._btn(act, "🗑 删除", self.on_delete_selected, kind="danger", pady=6)
+        self.btn_del.pack(side="left", padx=(0, 6))
 
         # 结果 / 日志
         nb = ttk.Notebook(rightc, style="MM.TNotebook")
@@ -533,7 +536,7 @@ class ModMasterApp:
             ("② 一键导入", "把 zip / 文件夹 / .ini 拖进窗口：自动解压 → 识别单模/多模 → 修复 → 安装到 GIMI\\Mods；重名时询问覆盖 / 保留两个 / 跳过；同角色 Mod 已存在时会弹窗让你选择删除旧 Mod 或暂不导入。"),
             ("③ 修复全部", "「一键扫描并修复全部」会依次处理已安装的所有 mod；每个 mod 修复前自动备份，可单独回滚。"),
             ("④ 进入游戏", "修复后切回游戏按 F10 重载；或用右上角「F10 重载」/「启动游戏」。个别仍异常的旧模型可回滚后按报告排查。"),
-            ("⑤ 报告与回滚", "每次修复/导入都会生成 Markdown 报告（reports 目录）和专属备份（backups 目录），可一键还原。"),
+            ("⑤ 报告与回滚 / 删除", "每次修复/导入都会生成 Markdown 报告（reports 目录）和专属备份（backups 目录），可一键还原；不用的 Mod 在列表选中后点「🗑 删除」（或按 Delete 键）移入 Mods\\_backups\\deleted_<名字>_<时间>\\，文件保留可手动恢复。"),
             ("⑥ 角色查重与生效检测", "「🧬 角色查重」列出同角色 / 同模型重复的 Mod，冲突组会标 ⚠，可选中后一键禁用或删除多余的那份（删除只是移入 Mods\\_backups，可恢复）；「✅ 生效检测」读取游戏日志 d3d11_log.txt，告诉你每个 Mod 是否真的被加载生效、还是需要重启验证。"),
         ]
         for title, body in steps:
@@ -601,6 +604,7 @@ class ModMasterApp:
         t.insert("end", "· 「扫描此 Mod」：只读检查，列出所有待修与需注意项（不修改文件）\n", "body")
         t.insert("end", "· 「回滚 / 撤销导入」：修复过的 Mod 还原到修复前；导入的 Mod 则撤销导入（移入 Mods\\_backups，可恢复旧版本）\n", "body")
         t.insert("end", "· 「INI 编辑」：可视化修改该 Mod 的 INI，保存前自动备份\n", "body")
+        t.insert("end", "· 「🗑 删除」：不用的 Mod 整个移入 Mods\\_backups\\deleted_<名字>_<时间>\\（文件保留可手动恢复）；也可选中后按 Delete 键\n", "body")
         t.configure(state="disabled")
 
     # ------------------------------------------------------------------ 列表
@@ -748,6 +752,8 @@ class ModMasterApp:
                     self._on_eff_ready(item[3])
         elif kind == "dup_delete_done":
             self._on_dup_delete_done(item[1], item[2])
+        elif kind == "delete_done":
+            self._on_delete_done(item[1], item[2])
         elif kind == "game_status":
             self.game_status = item[1]
             self._render_game_status()
@@ -1187,6 +1193,50 @@ class ModMasterApp:
         self.mods_by_name.pop(name, None)
         for d in (self.issue_counts, self.last_fix, self.scan_cache, self.last_results):
             d.pop(name, None)
+        self.refresh_mods()
+
+    # ------------------------------------------------------------------ 主列表：删除 Mod
+    def on_delete_selected(self) -> None:
+        """主列表手动删除选中的 Mod：整个目录移到 Mods\\_backups\\deleted_<名字>_<时间>（文件保留可恢复）。"""
+        name = self._require_selected()
+        if not name or self.busy:
+            return
+        if not (config.MODS_DIR / name).is_dir():
+            self.refresh_mods()
+            return
+        m = self.mods_by_name.get(name, {}) or {}
+        st = m.get("stats", {}) or {}
+        ask = (f"确定把「{name}」从 Mods 目录删除吗？\n\n"
+               f"· 文件不会真的丢失：整个 Mod（{st.get('size_text', '?')}）会移到 Mods\\_backups\\deleted_{name}_<时间>\\，想找回手动移回即可\n"
+               "· 只删这个 Mod 的目录，同角色其它版本和其它 Mod 都不受影响\n"
+               "· 删除后切回游戏按 F10 重载（或点软件右上角「F10 重载」）\n\n"
+               "确定删除？")
+        if not messagebox.askyesno("删除 Mod", ask, parent=self.root):
+            return
+        self._set_busy(True, f"正在删除 {name}…")
+        self._log(f"删除 Mod {name} …")
+        def work():
+            try:
+                res = pipeline.delete_mod(name)
+            except Exception as exc:
+                res = {"ok": False, "message": str(exc)}
+            self.q.put(("delete_done", name, res))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_delete_done(self, name: str, res: dict) -> None:
+        self._set_busy(False, res.get("message", ""))
+        self._log(f"删除 Mod：{res.get('message', '')}")
+        if not res.get("ok"):
+            messagebox.showwarning("提示", res.get("message", "删除失败"), parent=self.root)
+            return
+        self.mods = [m for m in self.mods if m["name"] != name]
+        self.mods_by_name.pop(name, None)
+        for d in (self.issue_counts, self.last_fix, self.scan_cache, self.last_results):
+            d.pop(name, None)
+        self.dup_conflicts.discard(name)
+        self._render_actions([], header=f"已删除 · {name}",
+                             footer=f"{res.get('message', '')}。\n文件仍在 Mods\\_backups 里，可手动移回恢复；回游戏按 F10 重载。")
+        self.nb.select(0)
         self.refresh_mods()
 
     def on_open_gimi_dir(self) -> None:
@@ -1647,7 +1697,8 @@ class ModMasterApp:
             ("info", "一、最常见用法\n"),
             ("body", "1. 拖入 mod 压缩包 / 文件夹 / .ini（或点左侧「选择 mod 文件」）→ 自动解压 → 识别单模/多模 → 智能修复 → 安装到 GIMI\\Mods。\n"
                      "2. 已安装的 mod：点左侧「⚡ 一键扫描并修复全部」，或选中某个 Mod 点「🔧 修复此 Mod」。\n"
-                     "3. 切回游戏按 F10 重载（或点右上角「🔄 F10 重载」）；首次启动点「🚀 启动游戏」。\n\n"),
+                     "3. 切回游戏按 F10 重载（或点右上角「🔄 F10 重载」）；首次启动点「🚀 启动游戏」。\n"
+                     "4. 不用的 Mod：在列表选中后点「🗑 删除」（或按 Delete 键）→ 确认 → 整个 Mod 移入 Mods\\_backups\\deleted_<名字>_<时间>\\，想恢复手动移回即可。\n\n"),
             ("info", "二、它会自动做什么\n"),
             ("body", "· 哈希修复：把旧版本哈希映射到 7.2（4.1/4.3/4.4-4.7/5.4/7.2 映射表；4.1 角色还会重映射 blend 顶点组）。\n"
                      "· 撕裂修复：补全/修正 VertexLimitRaise 的 override_vertex_count、override_byte_stride；检查 Position/Blend/Texcoord/IB 资源缺失与 stride 异常。\n"
@@ -1656,7 +1707,7 @@ class ModMasterApp:
             ("info", "三、安全与回滚\n"),
             ("body", "· 修复前会把所有将被修改的文件备份到 backups\\<名字>_<时间>\\（含 manifest）；\n"
                      "· 「↩ 回滚 / 撤销导入」：修复过的 Mod 还原文件并移除本次新建的 ORFix 报告/平法线等；导入的 Mod 则撤销导入——整个 Mod 移入 Mods\\_backups（不删除文件，导入时覆盖的旧版本会恢复）；「↩ 备份与回滚」可看全部历史备份；\n"
-                     "· 不会删除你的 mod 文件；同 mod 多活动 INI 冲突时只改名加 DISABLED 前缀；\n"
+                     "· 不会真的删除你的 mod 文件：「🗑 删除」只是把整个 Mod 移入 Mods\\_backups\\deleted_<名字>_<时间>\\ 回收站，可手动移回；同 mod 多活动 INI 冲突时只改名加 DISABLED 前缀；\n"
                      "· 每次修复/导入都会写 Markdown 报告到 reports\\ 目录。\n\n"),
             ("info", "四、为什么还会有人物撕裂 / 变绿？\n"),
             ("body", "· 撕裂：极旧模型（哈希已不在映射表里、顶点数/IB 结构已不兼容 7.2）；报告会标 ⚠️ 需注意项；可回滚后换 7.2 版 mod。\n"
@@ -1673,6 +1724,7 @@ class ModMasterApp:
             ("info", "六、其他\n"),
             ("body", "· 7z/rar：本机未装 7-Zip/WinRAR 时，请把压缩包转成 zip 或解压后拖入文件夹。\n"
                      "· 禁用/启用：选中 Mod 点「⏸ 禁用 / ▶ 启用」，禁用只是给活动 INI 加 DISABLED 前缀并记录清单，可一键恢复。\n"
+                     "· 删除 Mod：主列表选中 →「🗑 删除」或 Delete 键（移入 Mods\\_backups 回收站，不真删；也可在「🧬 角色查重」里删除所选）。\n"
                      "· INI 编辑器：选中 Mod →「📝 INI 编辑」，保存前自动备份，可恢复最近备份。\n"),
             ("sub", f"\n路径：Mods = {config.MODS_DIR}\n备份 = {config.BACKUP_ROOT}\n报告 = {config.REPORT_DIR}"),
         ]
