@@ -21,7 +21,7 @@ INI 可视化编辑、删除不用的 Mod（移入回收站可恢复）、角色
 
 ## 一、下载与安装
 
-1. **获取代码**：`git clone https://github.com/lazofvwupb-crypto/ModMaster.git`，或在 [Releases](https://github.com/lazofvwupb-crypto/ModMaster/releases) 下载 `ModMaster-v1.1.0.zip` 解压。
+1. **获取代码**：`git clone https://github.com/lazofvwupb-crypto/ModMaster.git`，或在 [Releases](https://github.com/lazofvwupb-crypto/ModMaster/releases) 下载最新的 `ModMaster-v1.1.8.zip` 解压（旧版本在 Releases 历史里）。
 2. **环境**：Windows 10/11 + Python 3.11（自带 tkinter）。默认游戏路径按 `D:\GenshinPS\...` 约定，可在 `modmaster/config.py` 或环境变量中修改（见下方 FAQ）。
 3. **可选依赖**：`pip install -r requirements.txt`（`tkinterdnd2` 启用拖拽；`psutil` 作进程检测兜底）。不装也能运行，拖拽不可用时用按钮选择文件。
 4. **启动**：双击 `启动Mod大师.bat`，或命令行 `pythonw app.py`。
