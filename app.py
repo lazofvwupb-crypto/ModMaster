@@ -34,7 +34,7 @@ from modmaster import chars, config, effective, keybinds, pipeline, scanner
 from modmaster.models import ImportResult
 
 APP_TITLE = "ModMaster · 原神 Mod 智能修复大师"
-VERSION = "1.1.7"
+VERSION = "1.1.8"
 
 # ---- 配色 ----
 BG = "#0d1117"
@@ -2031,7 +2031,7 @@ class ModMasterApp:
             ("body", "· 哈希修复：把旧版本哈希映射到 7.2（4.1/4.3/4.4-4.7/5.4/7.2 映射表；4.1 角色还会重映射 blend 顶点组——合并包 / 多版本子目录里的 *blend*.buf 也会递归查找一起处理，避免 4.1 老 Mod 人物撕裂）。\n"
                      "· 撕裂修复：补全/修正 VertexLimitRaise 的 override_vertex_count、override_byte_stride；检查 Position/Blend/Texcoord/IB 资源缺失与 stride 异常。\n"
                      "· INI 智能编辑：识别同一 Mod 里多个活动 INI 覆盖同一模型 hash 的冲突（保留主 INI、其余改名 DISABLED 并备份）；检测旧槽位/旧 AGMG 写法；重复 section 等。\n"
-                     "· 防变绿 / ORFix：把旧版贴图绑定规范化到 7.2 约定（ps-t0=NormalMap、ps-t1=Diffuse、ps-t2=LightMap），补 `run = CommandList\\global\\ORFix\\ORFix`；多形态包（if / else 多分支）逐分支补全、并清理多余的总调用；ORFix 材质修复；缺少法线时生成平法线。\n\n"),
+                     "· 防变绿 / ORFix：把旧版贴图绑定规范化到 7.2 约定（ps-t0=NormalMap、ps-t1=Diffuse、ps-t2=LightMap），补 `run = CommandList\\global\\ORFix\\ORFix`；多形态包（if / else 多分支）逐分支补全、并清理多余的总调用；只把材质槽 ps-t0..ps-t9 当作绑定（ps-t69 TexFx / ps-t70 outline 不算），已有 ORFix 不再重复补、重复调用清成一条（ORFIX-DUP）；ORFix 材质修复；缺少法线时生成平法线。\n\n"),
             ("info", "三、安全与回滚\n"),
             ("body", "· 修复前会把所有将被修改的文件备份到 backups\\<名字>_<时间>\\（含 manifest）；\n"
                      "· 「↩ 回滚 / 撤销导入」：修复过的 Mod 还原文件并移除本次新建的 ORFix 报告/平法线等；导入的 Mod 则撤销导入——整个 Mod 移入 Mods\\_backups（不删除文件，导入时覆盖的旧版本会恢复）；「↩ 备份与回滚」可看全部历史备份；\n"

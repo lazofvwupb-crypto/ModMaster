@@ -30,6 +30,9 @@ from .models import Action
 
 # ps-tN = ResourceXxx.0  [; 注释]
 _PS_T_RE = re.compile(r"^(\s*)(\$?ps-t(\d+))(\s*=\s*)(\S+)(.*)$", re.IGNORECASE)
+# 材质贴图槽只到 ps-t9；ps-t69/TexFx、ps-t70 outline 等是高编号的效应/辅助槽位，
+# 不能用它们判断「材质绑定之后有没有 ORFix」（否则会把已有 ORFix 的段落误判为缺少）。
+_MATERIAL_SLOT_MAX = 9
 # filename = ... / include = ...
 _PATH_KEY_RE = re.compile(r"^(\s*)(filename|include)(\s*=\s*)(.*)$", re.IGNORECASE)
 _ORFIX_RUN_RE = re.compile(r"run\s*=\s*commandlist\\global\\orfix\\(?:orfix|nnfix)", re.IGNORECASE)
@@ -114,7 +117,7 @@ def apply(mod_root: Path, backup_dir: Path) -> list[Action]:
                     action.applied = True
                 else:
                     action.error = "未找到可规范化的旧版槽位绑定"
-            elif action.rule == "ORFIX-MISS":
+            elif action.rule in ("ORFIX-MISS", "ORFIX-DUP"):
                 if _fix_orfix_missing(ini, ini_path, action):
                     action.applied = True
                 else:
@@ -540,8 +543,12 @@ def _section_units(ini, section) -> List[Tuple[str, int, int]]:
 def _unit_orfix_action(ini, start: int, end: int) -> Optional[Tuple[str, int, str, bool]]:
     """判断一个分支/顶层单元对 ORFix 的需求。
 
-    返回 None（单元内没有 ps-t 绑定，无需处理），或：
-      ("covered", -1, "", False)：最后一个 ps-t 之后已经有 ORFix / NNFix；
+    只把**材质槽位** ps-t0..ps-t9 当作「绑定」；ps-t69（TexFx）/ ps-t70（outline）等高编号
+    效应槽位不参与判断——否则像 `ps-t1=Diffuse; run ORFix; ps-t69=TexFx; run TexFx; draw`
+    这种本来已经调用了 ORFix 的段落会被误判成「最后一个 ps-t 之后没有 ORFix」而重复补一条。
+
+    返回 None（单元内没有材质 ps-t 绑定，无需处理），或：
+      ("covered", -1, "", False)：最后一个材质 ps-t 之后已经有 ORFix / NNFix；
       ("insert", 行号, 缩进, has_action)：需要在 行号 前插入；has_action 表示之后是否紧跟
       绘制/其它 run（True：必须就地插在动作前；False：纯绑定分支，可被 section 末尾的 ORFix 覆盖）。
     """
@@ -551,7 +558,8 @@ def _unit_orfix_action(ini, start: int, end: int) -> Optional[Tuple[str, int, st
         st = raw.strip()
         if not st or st.startswith(";") or st.startswith("#"):
             continue
-        if _PS_T_RE.match(raw):
+        m = _PS_T_RE.match(raw)
+        if m and int(m.group(3)) <= _MATERIAL_SLOT_MAX:
             last_bind = idx
     if last_bind is None:
         return None
@@ -568,6 +576,45 @@ def _unit_orfix_action(ini, start: int, end: int) -> Optional[Tuple[str, int, st
     raw = ini.lines[last_bind]
     indent = raw[:len(raw) - len(raw.lstrip())]
     return ("insert", last_bind + 1, indent, False)
+
+
+def _orfix_duplicate_lines(ini, section) -> List[int]:
+    """找同一绑定组里「连续/重复」的 ORFix / NNFix 调用，返回需移除的多余行号（保留第一条）。
+
+    重复判定：两条 ORFix/NNFix 之间只有空行/注释/非材质绑定（如 ps-t69 TexFx、ib= 等），
+    没有 if/else/endif、没有 draw、也没有其它 run —— 这样连续调用会把已经重排好的槽位
+    再当成新布局读一遍，造成颜色错位（整身发黄/发绿）。嵌套分支各自带 ORFix 是正常写法，
+    分支头会切断分组，不会被误判。
+    """
+    start = section.header_index + 1
+    end = min(section.end_index, len(ini.lines))
+    pending = None  # 当前绑定组里已见到的第一条 ORFix 行号
+    dups: List[int] = []
+    for idx in range(start, end):
+        raw = ini.lines[idx]
+        st = raw.strip()
+        if not st or st.startswith(";") or st.startswith("#"):
+            continue
+        if _ORFIX_RUN_RE.search(raw):
+            if pending is not None:
+                dups.append(idx)
+            else:
+                pending = idx
+            continue
+        if (
+            _DRAW_LINE_RE.match(raw)
+            or _RUN_ANY_RE.match(raw)
+            or _IF_HEAD_RE.match(st)
+            or _ELSEIF_HEAD_RE.match(st)
+            or _ELSE_HEAD_RE.match(st)
+            or _ENDIF_HEAD_RE.match(st)
+        ):
+            pending = None
+            continue
+        m = _PS_T_RE.match(raw)
+        if m and int(m.group(3)) <= _MATERIAL_SLOT_MAX:
+            pending = None  # 新的材质绑定 → 之前的 ORFix 覆盖不到它
+    return dups
 
 
 def _orfix_plan_section(ini, section, kind: str) -> Tuple[List[Tuple[int, str]], List[int]]:
@@ -656,9 +703,11 @@ def _orfix_plan_for_section(ini, section) -> Optional[dict]:
     if not kind:
         return None
     inserts, removals = _orfix_plan_section(ini, section, kind)
+    dups = _orfix_duplicate_lines(ini, section)
+    removals = sorted(set(removals) | set(dups))
     if not inserts and not removals:
         return None
-    return {"kind": kind, "inserts": inserts, "removals": removals}
+    return {"kind": kind, "inserts": inserts, "removals": removals, "duplicates": dups}
 
 
 def _check_orfix_missing(mod_root: Path, active_inis: List[Path], actions: List[Action]) -> None:
@@ -695,18 +744,33 @@ def _check_orfix_missing(mod_root: Path, active_inis: List[Path], actions: List[
                 if kind == "NNFix" else
                 "新版槽位（ps-t0=NormalMap / ps-t1=Diffuse）"
             )
-            action = Action(
-                kind="inifix",
-                rule="ORFIX-MISS",
-                title=f"{section.name} 缺少 ORFix 调用 → 补 {kind}",
-                detail=(
-                    f"{ini_path.name} 的 {section.name} 使用{layout_desc}，但没有 `run = CommandList\\global\\ORFix\\{kind}`。"
-                    f"Genshin 6.1+ 贴图槽位变更后必须调用 ORFix/NNFix 才能正确对应槽位，否则角色会变绿/材质错位；"
-                    f"将补 `{line}`（多分支段落会逐分支补全；face 段不补，幂等）"
-                ),
-                files=[rel],
-                severity="fix",
-            )
+            if plan_info.get("duplicates") and not plan_info["inserts"]:
+                action = Action(
+                    kind="inifix",
+                    rule="ORFIX-DUP",
+                    title=f"{section.name} 重复调用 ORFix/NNFix → 移除多余调用",
+                    detail=(
+                        f"{ini_path.name} 的 {section.name} 同一绑定组里 ORFix/NNFix 被连续调用了不止一次"
+                        f"（典型情形：绑定里夹着 TexFx 的 ps-t69 等非材质槽位，被误判为缺少 ORFix 后又补了一条）。"
+                        f"连续调用会把已经重排好的槽位再当成新布局读一遍，颜色错位（整身发黄/发绿）；"
+                        f"将移除多余的调用（保留第一条，幂等）"
+                    ),
+                    files=[rel],
+                    severity="fix",
+                )
+            else:
+                action = Action(
+                    kind="inifix",
+                    rule="ORFIX-MISS",
+                    title=f"{section.name} 缺少 ORFix 调用 → 补 {kind}",
+                    detail=(
+                        f"{ini_path.name} 的 {section.name} 使用{layout_desc}，但没有 `run = CommandList\\global\\ORFix\\{kind}`。"
+                        f"Genshin 6.1+ 贴图槽位变更后必须调用 ORFix/NNFix 才能正确对应槽位，否则角色会变绿/材质错位；"
+                        f"将补 `{line}`（多分支段落会逐分支补全；face 段不补，幂等）"
+                    ),
+                    files=[rel],
+                    severity="fix",
+                )
             action.section = section.name  # 供 apply 定位到具体 section
             actions.append(action)
 

@@ -753,6 +753,138 @@ ps-t1 = ResourceChildeScarfLightMap.0
         scarf = read_text(self.mod_root / "uncovered.ini")
         self.assertEqual(scarf.count(NNFIX), 1)
 
+    def test_texfx_ps_t69_after_existing_orfix_not_flagged(self):
+        # 类似 Sandrone：新版槽位 + 已经有一条 ORFix，之后才绑 ps-t69（TexFx）再 run TexFx
+        # ps-t69 不是材质槽，不能让它把 ORFix 挤到「最后 ps-t」之前 → 不应再补一条
+        self.write_lib()
+        self.write("sandrone.ini", """[TextureOverrideSandroneA]
+hash = 73c8cae2
+match_first_index = 0
+ib = ResourceSandroneAIB
+ps-t2 = ResourceSandroneALightMap
+ps-t0 = ResourceSandroneANormalMap
+ps-t1 = ResourceSandroneADiffuse
+run = CommandList\\global\\ORFix\\ORFix
+ps-t69 = ResourceTexfxmap
+run = Commandlist\\TexFx\\T.0
+drawindexed = 80859, 0, 0
+""")
+        actions = [a for a in self.plan() if a.rule in ("ORFIX-MISS", "ORFIX-DUP")]
+        self.assertEqual(actions, [])
+        before = read_text(self.mod_root / "sandrone.ini")
+        self.apply()
+        self.assertEqual(read_text(self.mod_root / "sandrone.ini"), before)
+
+    def test_duplicate_orfix_removed(self):
+        # 同一绑定组里连续两次 ORFix（中间只有 ps-t69）→ ORFIX-DUP 移除多余的那条（保留第一条）
+        self.write_lib()
+        self.write("sandrone.ini", """[TextureOverrideSandroneA]
+hash = 73c8cae2
+match_first_index = 0
+ib = ResourceSandroneAIB
+ps-t2 = ResourceSandroneALightMap
+ps-t0 = ResourceSandroneANormalMap
+ps-t1 = ResourceSandroneADiffuse
+run = CommandList\\global\\ORFix\\ORFix
+ps-t69 = ResourceTexfxmap
+run = CommandList\\global\\ORFix\\ORFix
+run = Commandlist\\TexFx\\T.0
+drawindexed = 80859, 0, 0
+
+[TextureOverrideSandroneD]
+hash = 73c8cae2
+match_first_index = 105087
+ib = ResourceSandroneDIB
+ps-t2 = ResourceSandroneDLightMap
+ps-t0 = ResourceSandroneDNormalMap
+ps-t1 = ResourceSandroneDDiffuse
+run = CommandList\\global\\ORFix\\ORFix
+drawindexed = 5796, 0, 0
+""")
+        dups = [a for a in self.plan() if a.rule == "ORFIX-DUP"]
+        self.assertEqual(len(dups), 1)
+        self.assertEqual(dups[0].severity, "fix")
+        self.assertIn("TextureOverrideSandroneA", dups[0].title)
+        # 不应误报 ORFIX-MISS
+        self.assertEqual([a for a in self.plan() if a.rule == "ORFIX-MISS"], [])
+
+        applied = self.apply()
+        self.assertTrue(any(a.rule == "ORFIX-DUP" and a.applied for a in applied))
+        text = read_text(self.mod_root / "sandrone.ini")
+        self.assertEqual(text.count(ORFIX), 2)  # A 剩 1 条 + D 的 1 条
+        a_part = text.split("[TextureOverrideSandroneA]")[1].split("[TextureOverrideSandroneD]")[0]
+        self.assertEqual(a_part.count(ORFIX), 1)
+        lines = [l.strip() for l in a_part.splitlines()]
+        idx_orfix = lines.index(ORFIX)
+        idx_t69 = lines.index("ps-t69 = ResourceTexfxmap")
+        self.assertLess(idx_orfix, idx_t69)  # 保留的是第一条
+        # 备份保留原内容（两条 ORFix）
+        baks = list(self.backup_dir.rglob("sandrone.ini"))
+        self.assertEqual(len(baks), 1)
+        self.assertEqual(read_text(baks[0]).count(ORFIX), 3)
+        # 幂等
+        self.assertEqual([a for a in self.plan() if a.rule in ("ORFIX-MISS", "ORFIX-DUP")], [])
+
+    def test_nested_branch_orfix_per_branch_not_duplicate(self):
+        # 嵌套 if 的两个分支各自带 ORFix（Kokomi / Wanderer 型）→ 不是重复，不应被清理
+        self.write_lib()
+        self.write("nested.ini", """[TextureOverrideKokomiBody]
+hash = 1bc3490d
+match_first_index = 0
+run = CommandListKokomiBody
+
+[CommandListKokomiBody]
+if $swapvar == 0
+	ib = ResourceKokomiBodyIB.0
+	if $swapvartex == 0
+	ps-t0 = ResourceKokomiBodyNormalMap.0
+	ps-t1 = ResourceKokomiBodyDiffuse.0
+	ps-t2 = ResourceKokomiBodyLightMap.0
+	run = CommandList\\global\\ORFix\\ORFix
+	drawindexed = auto
+	else if $swapvartex == 1
+	ps-t0 = ResourceKokomiBodyNormalMap.1
+	ps-t1 = ResourceKokomiBodyDiffuse.1
+	ps-t2 = ResourceKokomiBodyLightMap.1
+	run = CommandList\\global\\ORFix\\ORFix
+	drawindexed = auto
+	endif
+endif
+""")
+        self.assertEqual([a for a in self.plan() if a.rule in ("ORFIX-MISS", "ORFIX-DUP")], [])
+
+    def test_texfx_without_orfix_inserts_before_texfx_run(self):
+        # 没有 ORFix 的 TexFx 段落：插入点取最后一个材质 ps-t（ps-t1）之后，而不是 ps-t69 之后
+        self.write_lib()
+        self.write("texfx.ini", """[TextureOverrideSandroneA]
+hash = 73c8cae2
+match_first_index = 0
+ib = ResourceSandroneAIB
+ps-t2 = ResourceSandroneALightMap
+ps-t0 = ResourceSandroneANormalMap
+ps-t1 = ResourceSandroneADiffuse
+ps-t69 = ResourceTexfxmap
+run = Commandlist\\TexFx\\T.0
+drawindexed = 80859, 0, 0
+""")
+        miss = [a for a in self.plan() if a.rule == "ORFIX-MISS"]
+        self.assertEqual(len(miss), 1)
+        self.assertIn("ORFix", miss[0].title)
+        self.apply()
+        text = read_text(self.mod_root / "texfx.ini")
+        self.assertEqual(text.count(ORFIX), 1)
+        lines = [l.strip() for l in text.splitlines()]
+        idx_orfix = lines.index(ORFIX)
+        idx_t1 = lines.index("ps-t1 = ResourceSandroneADiffuse")
+        idx_t69 = lines.index("ps-t69 = ResourceTexfxmap")
+        idx_texfx = next(i for i, l in enumerate(lines) if l.startswith("run = Commandlist\\TexFx"))
+        self.assertLess(idx_t1, idx_orfix)
+        self.assertLess(idx_orfix, idx_texfx)
+        self.assertGreater(idx_t69, idx_t1)
+        # 幂等
+        self.assertEqual([a for a in self.plan() if a.rule in ("ORFIX-MISS", "ORFIX-DUP")], [])
+
+
 
 if __name__ == "__main__":
     unittest.main()

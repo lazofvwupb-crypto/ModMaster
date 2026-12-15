@@ -57,7 +57,7 @@ INI 可视化编辑、删除不用的 Mod（移入回收站可恢复）、角色
 | 生效检测 | 「✅ 生效检测」页签读取 GIMI 的 `d3d11_log.txt`，逐 Mod 判断：✅ 生效 / ❌ 未加载 / ⏳ 待重启验证（启动后改过 INI）/ ⏸ 已禁用 / — 无日志；显示日志会话时间与加载依据 |
 | 智能哈希修复 | 4.1 / 4.3 / 4.4–4.7 / 5.4 / 7.2 旧哈希 → 7.2 映射；4.1 角色同步重映射 Blend 顶点组（合并包/多版本子目录里的 blend 也会递归查找）；`old_draw_vb` 冲突处理 |
 | 撕裂修复（结构） | 补全 `VertexLimitRaise` 的 `override_vertex_count` / `override_byte_stride`；检查 Position/Blend/Texcoord/IB 缺失、stride 与顶点数一致性、`draw` 超顶点上限、`handling = skip` 缺失等 |
-| INI 智能编辑 | 同一 mod 多个活动 INI 抢同一模型 hash → 保留主 INI、其余改名加 `DISABLED` 前缀并备份；旧槽位/新槽位缺少 `ORFix`/`NNFix` 调用时**逐分支**补上（多形态包每个分支各补一条，face 段不补、已由调用方补过的不重复补）；检测旧 AGMG / ShaderRegex 写法、重复 section 等 |
+| INI 智能编辑 | 同一 mod 多个活动 INI 抢同一模型 hash → 保留主 INI、其余改名加 `DISABLED` 前缀并备份；旧槽位/新槽位缺少 `ORFix`/`NNFix` 调用时**逐分支**补上（多形态包每个分支各补一条，face 段不补、已由调用方补过的不重复补）；只把材质槽 `ps-t0..ps-t9` 当作绑定（`ps-t69` TexFx 等效应槽不算），同一绑定组重复的 `ORFix`/`NNFix` 自动清成一条（`ORFIX-DUP`）；检测旧 AGMG / ShaderRegex 写法、重复 section 等 |
 | 防变绿（ORFix） | 规范化旧版贴图绑定到 7.2 约定（`ps-t0`=NormalMap、`ps-t1`=Diffuse、`ps-t2`=LightMap）；旧版无 NormalMap 槽位（`ps-t0`=Diffuse、`ps-t1`=LightMap）自动补 `run = CommandList\global\ORFix\NNFix`（新槽位补 `ORFix`）；调用内置 ORFix 引擎修复材质；缺法线时生成合法平法线 DDS |
 | 启用 / 禁用 | 选中 Mod 一键禁用（活动 INI 改名加前缀并记录）或启用；不影响回滚 |
 | 删除 Mod（主列表） | 选中不用的 Mod 点操作条「🗑 删除」（或按 Delete 键）→ 弹出确认 → 整个 Mod 目录移入 `Mods\_backups\deleted_<名字>_<时间>\`（文件保留可手动恢复）；删除后刷新列表、清理缓存并提示 F10 重载 |
@@ -89,6 +89,8 @@ INI 可视化编辑、删除不用的 Mod（移入回收站可恢复）、角色
      - 已被 `TextureOverride` 等调用方补过（`run = CommandListXxx` + `run = ...\ORFix|NNFix`）的 `CommandList` 不重复补——ORFix 的引用槽位按当前绑定读取，连调两次会把 Diffuse / LightMap 再对调回去；
      - **多分支（`if $swapvar == N` 多形态）逐分支补全**：纯绑定分支补在最后一条 `ps-t` 之后；分支内自行 `draw` 或调用其它 CommandList（如 `run = CustomShaderTransparency`）的，在该动作之前就地补，并删除 `endif` 之后多余的总 `ORFix` 尾巴（否则会二次调用把槽位对调回去）；分支只绑定、由 IB 覆盖出图且尾巴在 `endif` 之后（可莉 / fnn 型）保持不动；
      - 旧式内联覆盖（`ps-t0`=Diffuse、`ps-t1`=LightMap、只 `ib` 绑定不自行绘制、且未调用其它 CommandList，如公子水刃 / 水枪）也补 `NNFix`；带外部 `run = CommandList\TexFx\...` 等效应节不碰；
+     - **只把材质槽 `ps-t0..ps-t9` 当作绑定**：`ps-t69`（TexFx）/ `ps-t70`（outline）等效应槽位不算——否则像 `ps-t1=Diffuse; run ORFix; ps-t69=TexFx; run TexFx; draw` 这样已有 ORFix 的段落会被误判成缺少 ORFix 又补一条（v1.1.8）；
+     - **重复调用清理（`ORFIX-DUP`）**：同一绑定组里连续两次 `ORFix`/`NNFix`（被重复补过、或模板本身写重）→ 移除多余那条、保留第一条；嵌套 `if` 分支各自带 ORFix 不算重复（v1.1.8）；
      - 找不到 `BufferValues\ORFix.ini` 全局库时只给警告，不瞎补；
    - 检测 `ShaderRegex`/旧 `AGMG` 着色器覆盖、重复 section 等，能自动改的改，其余标警告。
 4. **ORFix / 变绿（`orfix_bridge.py`）**
@@ -165,6 +167,7 @@ $py = 'python'   # 或你本机的 Python 3.11 解释器
 - **7z/rar**：本机没装 7-Zip/WinRAR 时会提示失败，请转成 zip 或解压后拖文件夹。
 - **极旧模型**：4.1 之前、哈希不在映射表里的角色/模组，工具不会乱改，会标 ⚠️；建议换 7.2 版。
 - **4.1 老 Mod 人物撕裂（顶点组未重映射）**：4.1 时代老 Mod 的顶点组编号与 7.2 不同（如宁光 Ningguang Base、安柏 Amber Global、莫娜、迪卢克、刻晴、温迪、芭芭拉等），只换哈希不重映射 Blend 顶点组会导致骨骼拉错顶点 → 撕裂。若 Mod 是合并包（`merged.ini` 在包根、`*Blend.buf` 在 `no skirt\` / `skirt\` 等版本子目录），旧版只在 INI 同目录找 blend 会漏掉（报告提示「缺少 blend .buf」）。v1.1.7 起会递归整个 Mod 目录查找并重映射（报告写「已重映射 4.1 顶点组（角色名）：N 个 blend 文件」）；之前装过的老 Mod 若报告里有过该 ⚠️，重跑一次「修复此 Mod」/「一键扫描并修复全部」即可补上（幂等，已处理过的 blend 会记录在 `.modmaster_state.json` 不重复映射）。7.2 时代原生 Mod 只有 7.2 新哈希，不会触发重映射。
+- **整身发黄**：`ORFix` / `NNFix` 被连续调用了两次——常见于带 TexFx 的 Mod（`ps-t69` 之后还多出一条 `run = CommandList\global\ORFix\ORFix`），第二次会把已重排的槽位再当新布局读一遍。v1.1.8 起 ORFix 规则只认材质槽 `ps-t0..ps-t9`，已有 ORFix 不再重复补；已有多余调用的 Mod 重跑「修复此 Mod」/「一键扫描并修复全部」即会以 `ORFIX-DUP` 清成一条（已修好木偶 `Sandrone`）。
 - **变绿**：确认已 F10 重载、mod 已启用；本工具会自动给旧贴图槽位补 `ORFix` / `NNFix` 调用（6.1+ 贴图槽位变更后最常见原因）；若多形态包切换时个别形态发绿（有的是绿的、有的正常），是该形态所在分支没补到 ORFix——重跑一次「修复此 Mod」/「一键扫描并修复全部」即可逐分支补全（v1.1.6+，幂等）；若报告提示残留旧 ShaderRegex/AGMG 覆盖，需手动删掉对应旧 shader 配置；旧模型没有 7.2 版时仍可能无法完全修好。
 - **多 mod 抢同一角色**：主列表会标「⚠同角色」，到「🧬 角色查重」页签选中想用的那份点「🔁 切换到此」即可一键切换（旧 Mod 只禁用不删除、文件都保留，可随时切回），也可禁用或删除多余的那份；导入同角色 Mod 时也会弹窗让你选择 禁用旧版并导入新版 / 删除旧版 / 暂不导入 / 仍然导入。
 - **多版本包被同时启用（撕裂/错乱）**：同一个 Mod 的 v1 / v2 / v3 / v4 等版本覆盖相同模型哈希，同时启用会重复绘制、互相覆盖，游戏内就是撕裂或错位——只启用一个版本即可。新版导入多版本包时会自动合并为一个文件夹并只启用默认版本（优先 manual）；已经分开成多个文件夹的，选中后逐个「⏸ 禁用」只留一个，或先合并再「🔀 切换版本」。
@@ -176,6 +179,7 @@ $py = 'python'   # 或你本机的 Python 3.11 解释器
 
 ## 九、版本
 
+- v1.1.8（2026-12-16）：**修复木偶全身发黄（ORFix 被重复调用）**——多分支 ORFix 规则此前把 `ps-t69`（TexFx）也当成材质槽，导致本来已有一条 `ORFix` 的 `TextureOverrideSandroneA`（`ps-t1=Diffuse; run ORFix; ps-t69=TexFx; run TexFx; draw`）被误判为缺少 ORFix、又多补了一条，两次调用把已重排的槽位再当新布局读一遍 → 整身发黄；现只把材质槽 `ps-t0..ps-t9` 当作绑定，并新增 `ORFIX-DUP`：同一绑定组里重复的 `ORFix`/`NNFix` 自动清成一条（保留第一条，嵌套分支不算重复）；已修复 `Sandrone`（移除多余 ORFix，与源文件一致）；新增 4 项 `test_inifixes` 测试（141 项全过）。
 - v1.1.7（2026-12-16）：**修复 4.1 老 Mod 合并包撕裂（顶点组未重映射）**——`hashfix` 的 4.1 顶点组重映射此前只在 INI 同目录找 `*blend*.buf`，合并包（`merged.ini` 在包根、blend 在 `no skirt\` / `skirt\` 等版本子目录）会漏掉并提示「缺少 blend .buf」，导致 4.1 老 Mod 撕裂；现在递归整个 Mod 目录查找并重映射，且触发条件改为 GIFix 同款「4.4 时代 remap 键 或 4.1 旧哈希」（7.2 原生 Mod 不再可能被误映射）；已修复新导入的 `Ningguang ishtar`（宁光，`no skirt` / `skirt` 两份 `NingguangBlend.buf` 按 Ningguang Base 表重映射）；新增 13 项 `test_hashfix` 测试。
 - v1.1.6（2026-12-16）：**多分支 ORFix 补全**——多形态 Mod（`if $swapvar == N` 多分支）逐分支补 `ORFix` / `NNFix`（纯绑定分支补在最后一条 `ps-t` 之后；分支内 `draw` / 调用其它 CommandList 的补在动作之前），并清理多余的顶层尾巴，修复「切换形态时有的发绿、有的正常」；已修复新导入的纳西妲多形态包（`新建文件夹 (10)` 的 Head / Body / Extra / BB 共 63 处分支）与公子的水刃 / 水枪旧槽位（`ImmersiveTartaglia` 补 `NNFix`）。
 - v1.1.5（2026-12-16）：新增**游戏内切换按键说明**——选中支持按键切换的 Mod 点 **「⌨ 按键说明」**（或看详情区「⌨ 游戏内按键」），列出每个按键及其功能与生效条件（按键、循环 / 开关 / 触发类型、作用变量与各取值含义、条件），如「→ / ← 切换形态：Tartaglia → …」「5 切换 Shader 常亮」「Q 触发爆发」；「🔀 切换版本」弹窗里每个版本下方标出该版本的按键；纯只读展示。
