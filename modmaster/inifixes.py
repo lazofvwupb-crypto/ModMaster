@@ -6,10 +6,13 @@
    并补 `run = CommandList\\global\\ORFix\\ORFix`），这是"人物变绿"的高置信度修复
 3. 高置信度路径混用修复（filename/include 值内混用 / 与 \\ 时统一为 /）
 4. 空/损坏 INI、重复 section、旧 ShaderRegex/AGMG 覆盖等检测与提示
+5. 旧版贴图槽位缺少 ORFix / NNFix 调用时自动补上（Genshin 6.1+ 贴图槽位变更后的必需行，
+   没有它旧 mod 的角色会变绿/材质错位；face 段按官方说明不补）
 
 规则：
 - INI-DUP: 多 INI 冲突/重复处理
 - TEX-SLOT: 贴图槽位规范化
+- ORFIX-MISS: 缺少 ORFix / NNFix 调用（旧槽位 → 自动补 NNFix / 新槽位缺 ORFix → 补 ORFix）
 - TEX-OLD: 旧 AGMG / ShaderRegex 覆盖提示
 - PATH-FIX: 路径混用修复
 - INI-CLEAN: INI 清理/提示
@@ -32,6 +35,12 @@ _PATH_KEY_RE = re.compile(r"^(\s*)(filename|include)(\s*=\s*)(.*)$", re.IGNORECA
 _ORFIX_RUN_RE = re.compile(r"run\s*=\s*commandlist\\global\\orfix\\(?:orfix|nnfix)", re.IGNORECASE)
 _OLD_SHADER_RE = re.compile(r"shaderregex|\bAGMG\b", re.IGNORECASE)
 ORFIX_RUN_LINE = "run = CommandList\\global\\ORFix\\ORFix"
+NNFIX_RUN_LINE = "run = CommandList\\global\\ORFix\\NNFix"
+_GIMI_SETTEX_RE = re.compile(r"run\s*=\s*commandlist\\gimi\\settextures", re.IGNORECASE)
+_DRAW_LINE_RE = re.compile(r"^\s*(drawindexed|drawindexedinstanced|draw)\b", re.IGNORECASE | re.MULTILINE)
+_LIBRARY_STEMS = {"orfix", "orfixapi", "region", "offset", "buffervalues"}
+_ORFIX_NAMESPACE_RE = re.compile(r"^\s*namespace\s*=\s*global\\orfix\s*$", re.IGNORECASE | re.MULTILINE)
+_ORFIX_LIB_DECL_RE = re.compile(r"^\s*namespace\s*=", re.IGNORECASE | re.MULTILINE)
 
 
 # ---------------------------------------------------------------------------
@@ -44,6 +53,7 @@ def plan(mod_root: Path) -> list[Action]:
 
     _check_ini_conflicts(mod_root, active_inis, actions)
     _check_old_texture_bindings(mod_root, active_inis, actions)
+    _check_orfix_missing(mod_root, active_inis, actions)
     _check_path_issues(mod_root, active_inis, actions)
     _check_ini_issues(mod_root, active_inis, actions)
     return actions
@@ -98,6 +108,11 @@ def apply(mod_root: Path, backup_dir: Path) -> list[Action]:
                     action.applied = True
                 else:
                     action.error = "未找到可规范化的旧版槽位绑定"
+            elif action.rule == "ORFIX-MISS":
+                if _fix_orfix_missing(ini, ini_path, action):
+                    action.applied = True
+                else:
+                    action.error = "未找到可补 ORFix / NNFix 的绘制段"
             elif action.rule == "PATH-FIX":
                 if _fix_path_mixing(ini, ini_path, action):
                     action.applied = True
@@ -330,17 +345,215 @@ def _check_old_texture_bindings(mod_root: Path, active_inis: List[Path], actions
                     files=[rel],
                     severity="fix",
                 ))
-            # 引用 LightMap 但未绑定 ps-t2 → 只提示
-            body_low = "\n".join(section.body()).lower()
-            if "lightmap" in body_low and "2" not in slots and "ps-t2" not in body_low:
-                actions.append(Action(
-                    kind="inifix",
-                    rule="TEX-SLOT",
-                    title="缺少 LightMap 槽位",
-                    detail=f"{ini_path.name} 的 {section.name} 引用了 LightMap 但未绑定 ps-t2 槽位，可能导致光照异常（需人工确认）",
-                    files=[rel],
-                    severity="warn",
-                ))
+            # 新槽位（t0=NormalMap,t1=Diffuse）引用了 LightMap 却没绑到 ps-t2 → 只提示
+            allslots = _all_slot_lines(ini, section)
+            if _orfix_layout(allslots) == "ORFix":
+                t2 = [r.lower() for _, s, r, _ in allslots if s == "2"]
+                has_lm = any("lightmap" in r.lower() for _, _, r, _ in allslots)
+                if has_lm and not any("lightmap" in r for r in t2):
+                    actions.append(Action(
+                        kind="inifix",
+                        rule="TEX-SLOT",
+                        title="缺少 LightMap 槽位",
+                        detail=f"{ini_path.name} 的 {section.name} 引用了 LightMap 但未绑定到 ps-t2 槽位，可能导致光照异常（需人工确认）",
+                        files=[rel],
+                        severity="warn",
+                    ))
+
+
+# ---------------------------------------------------------------------------
+# 2.5 缺少 ORFix / NNFix 调用（旧槽位 / 新槽位缺 ORFix）
+# ---------------------------------------------------------------------------
+def _orfix_library_available(mod_root: Path) -> bool:
+    """Mods 目录下是否存在带 `namespace = global\\ORFix` 的全局库（如 BufferValues/ORFix.ini）。"""
+    mods_dir = mod_root.parent
+    if not mods_dir.is_dir():
+        return False
+    candidates = list(mods_dir.glob("*/ORFix.ini")) + list(mods_dir.glob("*/*/ORFix.ini"))
+    for p in candidates:
+        try:
+            txt = read_text(p)
+        except Exception:
+            continue
+        if "commandlistorfix" in txt.lower() or _ORFIX_NAMESPACE_RE.search(txt):
+            return True
+    return False
+
+
+def _is_library_ini(ini_path: Path, ini) -> bool:
+    """跳过 ORFix 全局库 / 区域/偏移库自身（避免往库里加 run 行）。"""
+    if ini_path.stem.lower() in _LIBRARY_STEMS:
+        return True
+    if _ORFIX_LIB_DECL_RE.search(ini.text):
+        return True
+    low = ini.text.lower()
+    if "commandlistorfix" in low or "commandlistnnfix" in low:
+        return True
+    return False
+
+
+def _orfix_layout(allslots: List[Tuple[int, str, str, str]]) -> Optional[str]:
+    """判断贴图槽位布局，返回应补的调用 "ORFix" / "NNFix"；无需处理返回 None。
+
+    - 旧版交换写法 ps-t0=Diffuse / ps-t1=NormalMap → 交给 TEX-SLOT 交换并补 ORFix，这里不处理
+    - 旧版无 NormalMap：ps-t0=Diffuse / ps-t1=LightMap → 补 NNFix（Genshin 6.1+ 必需）
+    - 新版：ps-t0=NormalMap / ps-t1=Diffuse → 缺 ORFix 时补 ORFix
+    """
+    t0 = [r.lower() for _, s, r, _ in allslots if s == "0"]
+    t1 = [r.lower() for _, s, r, _ in allslots if s == "1"]
+    t2 = [r.lower() for _, s, r, _ in allslots if s == "2"]
+    if not t0 or not t1:
+        return None
+    if all("diffuse" in r for r in t0) and all("normal" in r for r in t1):
+        return None
+    if any("normal" in r for r in t0):
+        if all(("diffuse" in r) or ("normal" in r) for r in t1):
+            return "ORFix"
+        return None
+    if all("diffuse" in r for r in t0) and all("lightmap" in r for r in t1):
+        if any("normal" in r for r in t2):
+            return None  # 法线在 t2 的旧写法，不自动判断
+        return "NNFix"
+    return None
+
+
+def _is_face_section(section) -> bool:
+    return "face" in section.name.lower()
+
+
+def _fixed_command_list_refs(ini) -> set:
+    r"""已被带 ORFix / NNFix / SetTextures 的 section 通过 `run = CommandListXxx` 调用的 CommandList 名（小写）。
+
+    例如 `[TextureOverrideXxxHead]` 里已经写了 `run = CommandList\global\ORFix\NNFix`，
+    它调用的 `[CommandListXxxHead]` 就不该再补一遍：ORFix 的引用槽位是按当前绑定读取的，
+    连续调用两次会把 Diffuse / LightMap 再对调一次，等于白修。
+    """
+    names: set = set()
+    for sec in ini.sections:
+        body = "\n".join(ini.lines[sec.header_index + 1:min(sec.end_index, len(ini.lines))])
+        if not (_ORFIX_RUN_RE.search(body) or _GIMI_SETTEX_RE.search(body)):
+            continue
+        for m in re.finditer(r"run\s*=\s*commandlist([A-Za-z0-9_]+)", body, re.IGNORECASE):
+            names.add(m.group(1).lower())
+    return names
+
+
+def _orfix_plan_for_section(ini, section) -> Optional[str]:
+    """单个 section 是否需要补 ORFix / NNFix；返回 "ORFix"/"NNFix" 或 None。"""
+    if _is_face_section(section):
+        return None  # 官方说明：face 段绝不能加 ORFix/NNFix（会变白脸）
+    body = "\n".join(ini.lines[section.header_index + 1:min(section.end_index, len(ini.lines))])
+    if _ORFIX_RUN_RE.search(body) or _GIMI_SETTEX_RE.search(body):
+        return None
+    name_low = section.name.lower()
+    if "commandlist" in name_low:
+        short = name_low[len("commandlist"):] if name_low.startswith("commandlist") else ""
+        if short and short in _fixed_command_list_refs(ini):
+            return None  # 调用它的 TextureOverride 里已经补过 ORFix / NNFix，避免重复调用
+        if not re.search(r"^\s*(?:ib|vb0|vb1)\s*=", body, re.IGNORECASE | re.MULTILINE):
+            return None
+    elif not _DRAW_LINE_RE.search(body):
+        return None
+    return _orfix_layout(_all_slot_lines(ini, section))
+
+
+def _orfix_insert_plan(ini, section, kind: str) -> List[Tuple[int, str]]:
+    """计算插入位置：(行号, 完整行文本)。行号基于当前 ini.lines。"""
+    end = min(section.end_index, len(ini.lines))
+    run_line = NNFIX_RUN_LINE if kind == "NNFix" else ORFIX_RUN_LINE
+    inserts: List[Tuple[int, str]] = []
+    draw_rows: List[int] = []
+    for idx in range(section.header_index + 1, end):
+        if _DRAW_LINE_RE.match(ini.lines[idx]):
+            draw_rows.append(idx)
+    if draw_rows:
+        # 内联绘制（或 CommandList 内含 draw）：插在每个 draw 行之前，保持同一分支/缩进
+        for idx in draw_rows:
+            raw = ini.lines[idx]
+            indent = raw[:len(raw) - len(raw.lstrip())]
+            inserts.append((idx, indent + run_line))
+    else:
+        # 纯 CommandList（只绑 ib / ps-t）：追加到 section 最后一个非空行之后（endif 之后）
+        pos = end
+        while pos > section.header_index + 1 and not ini.lines[pos - 1].strip():
+            pos -= 1
+        indent = ""
+        if pos - 1 > section.header_index:
+            prev = ini.lines[pos - 1]
+            ps = prev.strip()
+            if ps and not ps.startswith((";", "#")):
+                indent = prev[:len(prev) - len(prev.lstrip())]
+        inserts.append((pos, indent + run_line))
+    return inserts
+
+
+def _check_orfix_missing(mod_root: Path, active_inis: List[Path], actions: List[Action]) -> None:
+    """检测旧版贴图槽位/新槽位缺少 ORFix / NNFix 调用（7.2 人物变绿的最常见原因）。"""
+    if not _orfix_library_available(mod_root):
+        actions.append(Action(
+            kind="inifix",
+            rule="ORFIX-MISS",
+            title="缺少 ORFix 全局库，无法自动补 ORFix / NNFix 调用",
+            detail=(
+                "未在 Mods 下找到带 `namespace = global\\ORFix` 的全局库（通常是 BufferValues/ORFix.ini）。"
+                "旧版槽位 Mod 在 7.2 下会贴图错位/变绿，需要先安装 ORFix 全局库；本次跳过自动补全"
+            ),
+            files=[],
+            severity="warn",
+        ))
+        return
+    for ini_path in active_inis:
+        try:
+            ini = read_ini(ini_path)
+        except Exception:
+            continue
+        if _is_library_ini(ini_path, ini):
+            continue
+        rel = rel_to(ini_path, mod_root)
+        for section in ini.sections:
+            kind = _orfix_plan_for_section(ini, section)
+            if not kind:
+                continue
+            line = NNFIX_RUN_LINE if kind == "NNFix" else ORFIX_RUN_LINE
+            layout_desc = (
+                "旧版无 NormalMap 槽位（ps-t0=Diffuse / ps-t1=LightMap）"
+                if kind == "NNFix" else
+                "新版槽位（ps-t0=NormalMap / ps-t1=Diffuse）"
+            )
+            action = Action(
+                kind="inifix",
+                rule="ORFIX-MISS",
+                title=f"{section.name} 缺少 ORFix 调用 → 补 {kind}",
+                detail=(
+                    f"{ini_path.name} 的 {section.name} 使用{layout_desc}，但没有 `run = CommandList\\global\\ORFix\\{kind}`。"
+                    f"Genshin 6.1+ 贴图槽位变更后必须调用 ORFix/NNFix 才能正确对应槽位，否则角色会变绿/材质错位；"
+                    f"将补 `{line}`（face 段不补，幂等）"
+                ),
+                files=[rel],
+                severity="fix",
+            )
+            action.section = section.name  # 供 apply 定位到具体 section
+            actions.append(action)
+
+
+def _fix_orfix_missing(ini, ini_path: Path, action: Action) -> bool:
+    """给 action 指向的 section 补 run = CommandList\\global\\ORFix\\ORFix|NNFix。"""
+    section_name = getattr(action, "section", "")
+    target = None
+    for sec in ini.sections:
+        if sec.name.lower() == section_name.lower():
+            target = sec
+            break
+    if target is None:
+        return False
+    kind = _orfix_plan_for_section(ini, target)
+    if not kind:
+        return False
+    inserts = _orfix_insert_plan(ini, target, kind)
+    for idx, text in sorted(inserts, key=lambda x: x[0], reverse=True):
+        ini.lines.insert(idx, text)
+    ini.save()
+    return True
 
 
 def _all_slot_lines(ini, section) -> List[Tuple[int, str, str, str]]:

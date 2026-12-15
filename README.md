@@ -55,8 +55,8 @@ INI 可视化编辑、角色查重（一个角色一份 Mod）、生效检测、
 | 生效检测 | 「✅ 生效检测」页签读取 GIMI 的 `d3d11_log.txt`，逐 Mod 判断：✅ 生效 / ❌ 未加载 / ⏳ 待重启验证（启动后改过 INI）/ ⏸ 已禁用 / — 无日志；显示日志会话时间与加载依据 |
 | 智能哈希修复 | 4.1 / 4.3 / 4.4–4.7 / 5.4 / 7.2 旧哈希 → 7.2 映射；4.1 角色同步重映射 Blend 顶点组；`old_draw_vb` 冲突处理 |
 | 撕裂修复（结构） | 补全 `VertexLimitRaise` 的 `override_vertex_count` / `override_byte_stride`；检查 Position/Blend/Texcoord/IB 缺失、stride 与顶点数一致性、`draw` 超顶点上限、`handling = skip` 缺失等 |
-| INI 智能编辑 | 同一 mod 多个活动 INI 抢同一模型 hash → 保留主 INI、其余改名加 `DISABLED` 前缀并备份；检测旧贴图槽位 / 旧 AGMG / ShaderRegex 写法、重复 section 等 |
-| 防变绿（ORFix） | 规范化旧版贴图绑定到 7.2 约定（`ps-t0`=NormalMap、`ps-t1`=Diffuse、`ps-t2`=LightMap）；补 `run = CommandList\global\ORFix\ORFix`；调用内置 ORFix 引擎修复材质；缺法线时生成合法平法线 DDS |
+| INI 智能编辑 | 同一 mod 多个活动 INI 抢同一模型 hash → 保留主 INI、其余改名加 `DISABLED` 前缀并备份；旧槽位/新槽位缺少 `ORFix`/`NNFix` 调用时自动补上（face 段不补、已由调用方补过的不重复补）；检测旧 AGMG / ShaderRegex 写法、重复 section 等 |
+| 防变绿（ORFix） | 规范化旧版贴图绑定到 7.2 约定（`ps-t0`=NormalMap、`ps-t1`=Diffuse、`ps-t2`=LightMap）；旧版无 NormalMap 槽位（`ps-t0`=Diffuse、`ps-t1`=LightMap）自动补 `run = CommandList\global\ORFix\NNFix`（新槽位补 `ORFix`）；调用内置 ORFix 引擎修复材质；缺法线时生成合法平法线 DDS |
 | 启用 / 禁用 | 选中 Mod 一键禁用（活动 INI 改名加前缀并记录）或启用；不影响回滚 |
 | 回滚 / 撤销导入 | 单个 Mod「↩ 回滚 / 撤销导入」：修复过的 Mod 还原文件并移除修复时新建的平法线等；导入的 Mod 则撤销导入——整个 Mod 移入 `Mods\_backups`（不删文件），导入时覆盖的旧版本自动恢复；「↩ 备份与回滚」查看全部历史备份 |
 | INI 编辑器 | 可视化编辑 mod 的 INI，保存前自动备份，可恢复最近备份 |
@@ -81,6 +81,10 @@ INI 可视化编辑、角色查重（一个角色一份 Mod）、生效检测、
 3. **INI 智能编辑（`inifixes.py`）**
    - 扫描一个 mod 内所有 `.ini`：同一模型 hash 被多个活动 INI 同时覆盖 → 只保留主 INI（优先合并/主命名的），其余改名为 `DISABLED_*.ini`（可一键回滚/启用），避免 GIMI 加载顺序不确定导致模型互相覆盖撕裂；
    - 规范化贴图槽位（防变绿关键：`ps-t0` 法线、`ps-t1` 漫反射、`ps-t2` 光照图），迁移旧槽位写法；
+   - **自动补 ORFix / NNFix 调用**（6.1+ 贴图槽位变更的防变绿关键）：旧版槽位（`ps-t0`=Diffuse、`ps-t1`=LightMap，含 4 槽带 MetalMap/ShadowRamp）→ 补 `run = CommandList\global\ORFix\NNFix`；新版槽位（`ps-t0`=NormalMap、`ps-t1`=Diffuse）→ 补 `run = CommandList\global\ORFix\ORFix`；
+     - `face` 段（`*Face*`）**绝不补**（官方说明：给脸加 ORFix 会变白脸）；
+     - 已被 `TextureOverride` 等调用方补过（`run = CommandListXxx` + `run = ...\ORFix|NNFix`）的 `CommandList` 不重复补——ORFix 的引用槽位按当前绑定读取，连调两次会把 Diffuse / LightMap 再对调回去；
+     - 找不到 `BufferValues\ORFix.ini` 全局库时只给警告，不瞎补；
    - 检测 `ShaderRegex`/旧 `AGMG` 着色器覆盖、重复 section 等，能自动改的改，其余标警告。
 4. **ORFix / 变绿（`orfix_bridge.py`）**
    - 调用内置 ORFix Repair V5.1.2 引擎 `preview` 预览 → 备份后 `normal` 实际修复；ORFix 生成的 `ORFixRepair_*` 报告与自带 `.bak` 统一收进 `backups\<名字>_<时间>\_orfix_meta\`，`Mods` 目录保持干净（预览产物直接清理）；
@@ -151,7 +155,7 @@ $py = 'python'   # 或你本机的 Python 3.11 解释器
 
 - **7z/rar**：本机没装 7-Zip/WinRAR 时会提示失败，请转成 zip 或解压后拖文件夹。
 - **极旧模型**：4.1 之前、哈希不在映射表里的角色/模组，工具不会乱改，会标 ⚠️；建议换 7.2 版。
-- **变绿**：确认已 F10 重载、mod 已启用；若报告提示残留旧 ShaderRegex/AGMG 覆盖，需手动删掉对应旧 shader 配置。
+- **变绿**：确认已 F10 重载、mod 已启用；本工具会自动给旧贴图槽位补 `ORFix` / `NNFix` 调用（6.1+ 贴图槽位变更后最常见原因）；若报告提示残留旧 ShaderRegex/AGMG 覆盖，需手动删掉对应旧 shader 配置；旧模型没有 7.2 版时仍可能无法完全修好。
 - **多 mod 抢同一角色**：主列表会标「⚠同角色」，到「🧬 角色查重」页签一键禁用或删除多余的那份即可；导入同角色 Mod 时也会弹窗让你选择删除旧版 / 暂不导入。
 - **ORFix**：对没有历史备份记录的 mod 可能只给出少量修复项，这是引擎行为，不是失败。
 - 路径可用环境变量覆盖：`MODMASTER_MODS_DIR`、`MODMASTER_GAME_DIR`、`MODMASTER_GIMI_DIR`、`MODMASTER_FPS_DIR`、`MODMASTER_LAUNCH_SCRIPT`。
@@ -162,6 +166,7 @@ $py = 'python'   # 或你本机的 Python 3.11 解释器
 
 - v1.0.0（2026-12-15）：首个完整版（哈希 / 撕裂结构 / INI 智能编辑 / ORFix 变绿 / 平法线 / 拖拽与一键导入 / 一键扫描修复 / 启停 / 回滚 / INI 编辑器 / 报告 / 启动与 F10）。
 - v1.1.0（2026-12-15）：新增**角色查重 / 一个角色一份 Mod**（导入查重弹窗：删除旧版 / 暂不导入 / 仍导入；查重页签一键禁用或删除所选，删除移入 `_backups` 可恢复）与**生效检测**（读 `d3d11_log.txt` 判断是否生效、待重启验证）；启用新图标（窗口/任务栏/桌面快捷方式/标题栏），开源发布到 GitHub。
+- v1.1.1（2026-12-16）：修复**旧贴图槽位 Mod 变绿**——INI 智能编辑新增自动补 `ORFix` / `NNFix` 调用（旧 2/3/4 槽 → `NNFix`，新 3 槽 → `ORFix`；face 段不补、不重复补）；已用新规则修复 `可莉`、`fnn`、`流浪者性转`、`新建文件夹 (8)`（公子/娜维娅）的同类问题。
 
 ---
 

@@ -34,7 +34,7 @@ from modmaster import chars, config, effective, pipeline, scanner
 from modmaster.models import ImportResult
 
 APP_TITLE = "ModMaster · 原神 Mod 智能修复大师"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 # ---- 配色 ----
 BG = "#0d1117"

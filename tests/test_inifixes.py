@@ -11,6 +11,7 @@ from modmaster import inifixes
 from modmaster.fsutil import restore_backup, read_text
 
 ORFIX = "run = CommandList\\global\\ORFix\\ORFix"
+NNFIX = "run = CommandList\\global\\ORFix\\NNFix"
 
 
 class InifixesTestBase(unittest.TestCase):
@@ -323,6 +324,264 @@ ps-t1 = ResourceOldNormalMap.0
         text = read_text(p)
         self.assertIn("ps-t0 = ResourceOldNormalMap.0", text)
         self.assertIn(ORFIX, text)
+
+
+class TestOrfixMissing(InifixesTestBase):
+    """缺少 ORFix / NNFix 调用（旧槽位/新槽位）→ 自动补；Genshin 6.1+ 贴图错位/变绿的核心修复。"""
+
+    def write_lib(self):
+        lib = self.temp_dir / "BufferValues" / "ORFix.ini"
+        lib.parent.mkdir(parents=True, exist_ok=True)
+        lib.write_text("namespace = global\\ORFix\n[CommandListORFix]\n", encoding="utf-8")
+
+    def test_old_two_slot_commandlist_adds_nnfix(self):
+        self.write_lib()
+        self.write("merged.ini", """[TextureOverrideKleeHead]
+hash = 073c71f5
+match_first_index = 0
+run = CommandListKleeHead
+
+[CommandListKleeHead]
+if $swapvar == 0
+\tib = ResourceKleeHeadIB.0
+\tps-t0 = ResourceKleeHeadDiffuse.0
+\tps-t1 = ResourceKleeHeadLightMap.0
+\tps-t2 = ResourceKleeHeadShadowRamp.0
+endif
+
+[CommandListKleeFaceHeadDiffuse]
+ps-t0 = ResourceKleeFaceHeadDiffuse.0
+""")
+        actions = self.plan()
+        miss = [a for a in actions if a.rule == "ORFIX-MISS"]
+        self.assertEqual(len(miss), 1)
+        self.assertEqual(miss[0].severity, "fix")
+        self.assertIn("CommandListKleeHead", miss[0].title)
+        self.assertIn("NNFix", miss[0].title)
+        # face 段不补
+        self.assertFalse(any("Face" in a.title for a in miss))
+
+        applied = self.apply()
+        self.assertTrue(any(a.rule == "ORFIX-MISS" and a.applied for a in applied))
+        text = read_text(self.mod_root / "merged.ini")
+        self.assertEqual(text.count(NNFIX), 1)
+        # 补在 endif 之后（不在 if 分支里）
+        lines = text.splitlines()
+        idx_nnf = next(i for i, l in enumerate(lines) if NNFIX in l)
+        idx_endif = next(i for i, l in enumerate(lines) if l.strip() == "endif")
+        self.assertGreater(idx_nnf, idx_endif)
+        self.assertIn("ps-t2 = ResourceKleeHeadShadowRamp.0", text)
+        # 不往 face 段加
+        face_part = text.split("[CommandListKleeFaceHeadDiffuse]")[1]
+        self.assertNotIn("NNFix", face_part)
+        # 备份保留原内容
+        baks = list(self.backup_dir.rglob("merged.ini"))
+        self.assertEqual(len(baks), 1)
+        self.assertNotIn("NNFix", read_text(baks[0]))
+        # 幂等
+        self.assertEqual([a for a in self.plan() if a.rule == "ORFIX-MISS" and a.severity == "fix"], [])
+        # 再次 apply 不再修改
+        self.assertFalse(any(a.applied for a in self.apply()))
+        self.assertEqual(read_text(self.mod_root / "merged.ini").count(NNFIX), 1)
+
+    def test_inline_texture_override_insert_before_drawindexed(self):
+        self.write_lib()
+        self.write("inline.ini", """[TextureOverrideOldHead]
+hash = 12345678
+match_first_index = 0
+ib = ResourceOldHeadIB
+ps-t0 = ResourceOldHeadDiffuse
+ps-t1 = ResourceOldHeadLightMap
+drawindexed = 100, 0, 0
+""")
+        self.apply()
+        lines = read_text(self.mod_root / "inline.ini").splitlines()
+        i_run = next(i for i, l in enumerate(lines) if l.strip() == NNFIX)
+        i_draw = next(i for i, l in enumerate(lines) if l.strip().startswith("drawindexed"))
+        i_t1 = next(i for i, l in enumerate(lines) if "LightMap" in l)
+        self.assertLess(i_t1, i_run)
+        self.assertLess(i_run, i_draw)
+
+    def test_new_slots_missing_orfix_adds_orfix(self):
+        self.write_lib()
+        self.write("navia.ini", """[TextureOverrideNaviaHead]
+hash = 12345678
+match_first_index = 0
+run = CommandListNaviaHead
+
+[CommandListNaviaHead]
+if $swapvar == 0
+\tib = ResourceNaviaHeadIB.0
+\tps-t0 = ResourceNaviaHeadNormalMap.0
+\tps-t1 = ResourceNaviaHeadDiffuse.0
+\tps-t2 = ResourceNaviaHeadLightMap.0
+else if $swapvar == 1
+\tib = ResourceNaviaHeadIB.1
+\tps-t0 = ResourceNaviaHeadNormalMap.1
+\tps-t1 = ResourceNaviaHeadDiffuse.1
+\tps-t2 = ResourceNaviaHeadLightMap.1
+endif
+
+[CommandListNaviaFaceHeadDiffuse]
+ib = ResourceNaviaFaceIB.0
+ps-t0 = ResourceNaviaFaceHeadDiffuse.0
+""")
+        actions = [a for a in self.plan() if a.rule == "ORFIX-MISS"]
+        self.assertEqual(len(actions), 1)
+        self.assertIn("ORFix", actions[0].title.replace("NNFix", ""))
+        self.assertNotIn("NNFix", actions[0].title)
+        self.apply()
+        text = read_text(self.mod_root / "navia.ini")
+        self.assertEqual(text.count(ORFIX), 1)
+        self.assertNotIn(NNFIX, text)
+        # 插在 endif 之后、face 段之前
+        lines = text.splitlines()
+        i_run = next(i for i, l in enumerate(lines) if l.strip() == ORFIX)
+        i_face = next(i for i, l in enumerate(lines) if l.strip() == "[CommandListNaviaFaceHeadDiffuse]")
+        self.assertLess(i_run, i_face)
+        self.assertGreater(i_run, next(i for i, l in enumerate(lines) if l.strip() == "endif"))
+
+    def test_existing_orfix_nnfix_settextures_skipped(self):
+        self.write_lib()
+        self.write("ok.ini", f"""[CommandListA]
+ib = ResourceAIB
+ps-t0 = ResourceADiffuse
+ps-t1 = ResourceALightMap
+{NNFIX}
+
+[CommandListB]
+ib = ResourceBIB
+ps-t0 = ResourceBNormalMap
+ps-t1 = ResourceBDiffuse
+{ORFIX}
+
+[CommandListC]
+ib = ResourceCIB
+ps-t0 = ResourceCDiffuse
+ps-t1 = ResourceCLightMap
+run = CommandList\\GIMI\\SetTextures
+""")
+        actions = self.plan()
+        self.assertEqual([a for a in actions if a.rule == "ORFIX-MISS" and a.severity == "fix"], [])
+
+    def test_no_orfix_library_warns_only(self):
+        self.write("old.ini", """[TextureOverrideOldHead]
+hash = 12345678
+match_first_index = 0
+ib = ResourceOldHeadIB
+ps-t0 = ResourceOldHeadDiffuse
+ps-t1 = ResourceOldHeadLightMap
+drawindexed = 100, 0, 0
+""")
+        actions = self.plan()
+        miss = [a for a in actions if a.rule == "ORFIX-MISS"]
+        self.assertEqual(len(miss), 1)
+        self.assertEqual(miss[0].severity, "warn")
+        self.assertIn("缺少 ORFix 全局库", miss[0].title)
+        before = read_text(self.mod_root / "old.ini")
+        self.apply()
+        self.assertEqual(read_text(self.mod_root / "old.ini"), before)
+        self.assertFalse((self.mod_root / "old.ini").with_name("old.ini").stat().st_size == 0)
+
+    def test_library_ini_inside_mod_skipped(self):
+        self.write_lib()
+        self.write("ORFix.ini", """namespace = global\\ORFix
+[CommandListORFix]
+ib = ResourceFakeIB
+ps-t0 = ResourceFakeDiffuse
+ps-t1 = ResourceFakeLightMap
+""")
+        actions = self.plan()
+        self.assertEqual([a for a in actions if a.rule == "ORFIX-MISS"], [])
+
+    def test_legacy_swapped_handled_by_tex_slot_not_orfix_miss(self):
+        self.write_lib()
+        self.write("swapped.ini", """[TextureOverrideXxxHead]
+hash = 12345678
+match_first_index = 0
+run = CommandListXxxHead
+
+[CommandListXxxHead]
+ib = ResourceXxxHeadIB.0
+ps-t0 = ResourceXxxHeadDiffuse.0
+ps-t1 = ResourceXxxHeadNormalMap.0
+""")
+        actions = self.plan()
+        self.assertEqual([a for a in actions if a.rule == "ORFIX-MISS" and a.severity == "fix"], [])
+        self.assertTrue(any(a.rule == "TEX-SLOT" and a.severity == "fix" for a in actions))
+        self.apply()
+        text = read_text(self.mod_root / "swapped.ini")
+        self.assertIn(ORFIX, text)
+        self.assertNotIn(NNFIX, text)
+        self.assertIn("ps-t0 = ResourceXxxHeadNormalMap.0", text)
+        self.assertEqual([a for a in self.plan() if a.rule == "ORFIX-MISS" and a.severity == "fix"], [])
+
+    def test_crlf_and_indent_preserved(self):
+        self.write_lib()
+        p = self.mod_root / "crlf.ini"
+        p.write_bytes(
+            b"[TextureOverrideOldHead]\r\nhash = 12345678\r\nmatch_first_index = 0\r\n"
+            b"ib = ResourceOldHeadIB\r\nps-t0 = ResourceOldHeadDiffuse\r\n"
+            b"ps-t1 = ResourceOldHeadLightMap\r\n\tdrawindexed = 100, 0, 0\r\n"
+        )
+        self.apply()
+        raw = p.read_bytes()
+        self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+        text = read_text(p)
+        self.assertIn("\t" + NNFIX, text)
+
+
+    def test_commandlist_already_covered_by_override_not_double_added(self):
+        # 类似 ImmersiveTartaglia：TextureOverride 里已经写了 run = ...\NNFix，
+        # 它调用的 CommandList 不应再补一遍（否则连续两次 NNFix 会把槽位再对调回去）
+        self.write_lib()
+        self.write("tartaglia.ini", """[TextureOverrideChildeHead]
+hash = 531d9358
+match_first_index = 0
+run = CommandListChildeHead
+run = CommandList\\global\\ORFix\\NNFix
+
+[CommandListChildeHead]
+if $swapvar == 0
+\tib = ResourceChildeHeadIB.0
+\tps-t0 = ResourceChildeHeadDiffuse.0
+\tps-t1 = ResourceChildeHeadLightMap.0
+endif
+
+[TextureOverrideChildeBody]
+hash = 531d9358
+match_first_index = 9261
+run = CommandListChildeBody
+run = CommandList\\global\\ORFix\\NNFix
+
+[CommandListChildeBody]
+ib = ResourceChildeBodyIB.0
+ps-t0 = ResourceChildeBodyDiffuse.0
+ps-t1 = ResourceChildeBodyLightMap.0
+""")
+        miss = [a for a in self.plan() if a.rule == "ORFIX-MISS"]
+        self.assertEqual(miss, [])
+
+        # 同样旧槽位、但调用方没有补过 NNFix 的段仍会被补
+        self.write("uncovered.ini", """[TextureOverrideChildeScarf]
+hash = d7dd3b5f
+match_first_index = 0
+run = CommandListChildeScarf
+
+[CommandListChildeScarf]
+ib = ResourceChildeScarfIB.0
+ps-t0 = ResourceChildeScarfDiffuse.0
+ps-t1 = ResourceChildeScarfLightMap.0
+""")
+        miss2 = [a for a in self.plan() if a.rule == "ORFIX-MISS"]
+        self.assertEqual(len(miss2), 1)
+        self.assertIn("CommandListChildeScarf", miss2[0].title)
+        # apply 后也不会重复插到 tartaglia.ini 里
+        self.apply()
+        text = read_text(self.mod_root / "tartaglia.ini")
+        self.assertEqual(text.count(NNFIX), 2)
+        scarf = read_text(self.mod_root / "uncovered.ini")
+        self.assertEqual(scarf.count(NNFIX), 1)
 
 
 if __name__ == "__main__":
