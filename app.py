@@ -34,7 +34,7 @@ from modmaster import chars, config, effective, pipeline, scanner
 from modmaster.models import ImportResult
 
 APP_TITLE = "ModMaster · 原神 Mod 智能修复大师"
-VERSION = "1.1.2"
+VERSION = "1.1.3"
 
 # ---- 配色 ----
 BG = "#0d1117"
@@ -420,6 +420,7 @@ class ModMasterApp:
             ("🗑 删除所选", self.on_dup_delete, "danger"),
             ("⏸ 禁用 / 启用", self.on_dup_toggle, "secondary"),
             ("⟳ 重新查重", self.on_refresh_dup, "secondary"),
+            ("🔁 切换到此", self.on_dup_switch, "primary"),
         ]:
             self._btn(dbar, txt, cmd, kind=kind, pady=4, padx=8).pack(side="right", padx=2)
         dframe = tk.Frame(d3, bg=CARD)
@@ -533,11 +534,11 @@ class ModMasterApp:
         t.insert("end", "只需一个软件：拖入 mod 或点「一键扫描并修复全部」，其余交给它。\n\n", "body")
         steps = [
             ("① 智能恢复（防撕裂 / 防变绿）", "旧哈希自动映射到 7.2；补全 VertexLimitRaise 顶点数 / 步长；识别并禁用重复冲突 INI；重排贴图槽位并补 ORFix 材质修复，缺少法线时生成平法线。"),
-            ("② 一键导入", "把 zip / 文件夹 / .ini 拖进窗口：自动解压 → 识别单模/多模 → 修复 → 安装到 GIMI\\Mods；重名时询问覆盖 / 保留两个 / 跳过；同角色 Mod 已存在时会弹窗让你选择删除旧 Mod 或暂不导入。"),
+            ("② 一键导入", "把 zip / 文件夹 / .ini 拖进窗口：自动解压 → 识别单模/多模 → 修复 → 安装到 GIMI\\Mods；重名时询问覆盖 / 保留两个 / 跳过；同角色 Mod 已存在时会弹窗让你选择：禁用旧 Mod 并导入新的（不删文件、可随时切回）/ 删除旧 Mod 并导入新的 / 暂不导入 / 仍然导入。"),
             ("③ 修复全部", "「一键扫描并修复全部」会依次处理已安装的所有 mod；每个 mod 修复前自动备份，可单独回滚。"),
             ("④ 进入游戏", "修复后切回游戏按 F10 重载；或用右上角「F10 重载」/「启动游戏」。个别仍异常的旧模型可回滚后按报告排查。"),
             ("⑤ 报告与回滚 / 删除", "每次修复/导入都会生成 Markdown 报告（reports 目录）和专属备份（backups 目录），可一键还原；不用的 Mod 在列表选中后点「🗑 删除」（或按 Delete 键）移入 Mods\\_backups\\deleted_<名字>_<时间>\\，文件保留可手动恢复。"),
-            ("⑥ 角色查重与生效检测", "「🧬 角色查重」列出同角色 / 同模型重复的 Mod，冲突组会标 ⚠，可选中后一键禁用或删除多余的那份（删除只是移入 Mods\\_backups，可恢复）；「✅ 生效检测」读取游戏日志 d3d11_log.txt，告诉你每个 Mod 是否真的被加载生效、还是需要重启验证。"),
+            ("⑥ 角色查重与生效检测", "「🧬 角色查重」列出同角色 / 同模型重复的 Mod，冲突组会标 ⚠，可选中想用的那份点「🔁 切换到此」一键切换（旧 Mod 只禁用不删除，可随时切回），也可禁用或删除多余的那份（删除只是移入 Mods\\_backups，可恢复）；「✅ 生效检测」读取游戏日志 d3d11_log.txt，告诉你每个 Mod 是否真的被加载生效、还是需要重启验证。"),
         ]
         for title, body in steps:
             t.insert("end", title + "\n", "info")
@@ -752,6 +753,8 @@ class ModMasterApp:
                     self._on_eff_ready(item[3])
         elif kind == "dup_delete_done":
             self._on_dup_delete_done(item[1], item[2])
+        elif kind == "dup_switch_done":
+            self._on_dup_switch_done(item[1], item[2], item[3])
         elif kind == "delete_done":
             self._on_delete_done(item[1], item[2])
         elif kind == "game_status":
@@ -1083,7 +1086,7 @@ class ModMasterApp:
             title = ("⚠ " if conflict else "· ") + str(g.get("title") or g.get("char_name") or "未识别角色")
             note = "；".join(g.get("reasons", [])[:2]) or "同角色多份"
             if conflict:
-                note += " —— 同时启用 2 份以上会互相覆盖，请删除或禁用多余的那份"
+                note += " —— 同时启用 2 份以上会互相覆盖，请禁用或删除多余的那份（或用「🔁 切换到此」一键切换）"
             else:
                 note += " —— 仅 1 份启用，合规"
             t.insert("", "end", iid=gid, text=title, values=("冲突" if conflict else "合规", "", note),
@@ -1161,6 +1164,67 @@ class ModMasterApp:
         name = self._dup_selected()
         if name:
             self._toggle_mod(name)
+
+    def on_dup_switch(self) -> None:
+        """把同角色里选中的 Mod 切成当前启用：启用它并禁用同组其它启用项（不删除任何文件）。"""
+        name = self._dup_selected()
+        if not name or self.busy:
+            return
+        m = self.mods_by_name.get(name)
+        if not m:
+            self.refresh_mods()
+            return
+        others: list[str] = []
+        for g in (self.dup_info or {}).get("groups", []):
+            members = g.get("members", [])
+            if any(x.get("name") == name for x in members):
+                others = [x.get("name", "") for x in members
+                          if x.get("name") and x.get("name") != name and x.get("enabled")]
+                break
+        if not others and m.get("enabled"):
+            self._log(f"「{name}」已是当前唯一启用的同角色 Mod，无需切换。")
+            return
+        ask = (f"切换到「{name}」吗？\n\n"
+               f"· 将启用：{name}\n"
+               + (f"· 将禁用同角色的旧 Mod：{'、'.join(others)}（只停用，文件保留）\n" if others else "")
+               + "· 不删除任何文件，之后可随时在列表里或本页签再切回来\n"
+               "· 切换后切回游戏按 F10 重载生效\n\n确定切换？")
+        if not messagebox.askyesno("切换同角色 Mod", ask, parent=self.root):
+            return
+        self._set_busy(True, f"正在切换到 {name}…")
+        self._log(f"切换同角色 Mod → {name}（禁用：{', '.join(others) or '无'}）")
+        def work():
+            res_list: list[tuple[str, dict]] = []
+            try:
+                from modmaster import importer
+                for other in others:
+                    om = self.mods_by_name.get(other)
+                    if om:
+                        res_list.append((other, importer.set_enabled(om["path"], False)))
+                tm = self.mods_by_name.get(name)
+                if tm and not tm.get("enabled"):
+                    res_list.append((name, importer.set_enabled(tm["path"], True)))
+            except Exception as exc:
+                res_list.append((name, {"ok": False, "message": str(exc)}))
+            self.q.put(("dup_switch_done", name, others, res_list))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_dup_switch_done(self, name: str, others: list[str], res_list: list[tuple[str, dict]]) -> None:
+        self._set_busy(False, "切换完成")
+        ok = True
+        for who, res in res_list:
+            self._log(f"切换 · {who}：{res.get('message', '')}")
+            if not res.get("ok"):
+                ok = False
+                messagebox.showwarning("提示", f"{who}：{res.get('message', '切换失败')}", parent=self.root)
+        if ok:
+            txt = f"已切换到「{name}」" + (f"（已禁用：{'、'.join(others)}，文件保留，可随时切回）" if others else "")
+            self.status_lbl.configure(text=txt[:90])
+            self._log(txt + "；切回游戏按 F10 重载")
+        self.scan_cache.pop(name, None)
+        for o in others:
+            self.scan_cache.pop(o, None)
+        self.refresh_mods(select=name)
 
     def on_dup_delete(self) -> None:
         name = self._dup_selected()
@@ -1357,7 +1421,7 @@ class ModMasterApp:
                                 break
                             r = pipeline.import_source(p, conflict=ans, duplicate="ask", progress=self._progress_cb)
                         else:
-                            # 同角色 / 同模型 Mod 已存在：让用户选择删除旧 Mod 或暂不导入
+                            # 同角色 / 同模型 Mod 已存在：让用户选择禁用/删除旧 Mod 或暂不导入
                             d = ask_duplicate(r.duplicate_info, Path(p).name)
                             if d is None or d.get("action") == "skip":
                                 r = ImportResult(ok=False, source=p,
@@ -1367,6 +1431,7 @@ class ModMasterApp:
                             if d.get("action") == "replace":
                                 r = pipeline.import_source(p, conflict="ask", duplicate="replace",
                                                            delete_old=d.get("delete_old") or [],
+                                                           disable_old=d.get("disable_old") or [],
                                                            progress=self._progress_cb)
                             else:  # allow：两份都保留（不推荐，同角色可能互相覆盖）
                                 r = pipeline.import_source(p, conflict="ask", duplicate="off",
@@ -1406,7 +1471,7 @@ class ModMasterApp:
         req.event.set()
 
     def _handle_duplicate(self, req: DuplicateRequest) -> None:
-        """导入时检测到同角色 / 同模型 Mod：让用户勾选要删除的旧 Mod，或暂不导入。"""
+        """导入时检测到同角色 / 同模型 Mod：让用户勾选旧 Mod 并选择 禁用 / 删除 / 暂不导入 / 仍然导入。"""
         info = req.info or {}
         new_list = info.get("new", []) or []
         matches = list(info.get("matches", []) or [])
@@ -1416,8 +1481,8 @@ class ModMasterApp:
         dlg.configure(bg=BG)
         dlg.transient(self.root)
         dlg.grab_set()
-        w = 640
-        h = min(660, 340 + 38 * max(1, len(shown)) + 100)
+        w = 660
+        h = min(740, 360 + 38 * max(1, len(shown)) + 158)
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         dlg.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
         dlg.resizable(False, False)
@@ -1450,21 +1515,34 @@ class ModMasterApp:
         elif len(matches) > len(shown):
             tk.Label(box, text=f"…… 另有 {len(matches) - len(shown)} 个匹配未显示", bg=CARD, fg=MUTED,
                      font=self.f_small).pack(anchor="w", padx=10, pady=(0, 4))
-        tk.Label(dlg, text="☑ 勾选的旧 Mod 会在导入新 Mod 时被移入 Mods\\_backups（可恢复）；不勾选的旧 Mod 保留。",
-                 bg=BG, fg=MUTED, font=self.f_small).pack(anchor="w", padx=30, pady=(0, 8))
+        tk.Label(dlg, text="☑ 勾选的旧 Mod 按下面按钮处理：\n"
+                           "  ·「禁用」只停用不删除（文件保留，可在列表里或「🧬 角色查重」页签随时启用切回）；\n"
+                           "  ·「删除」会移入 Mods\\_backups 回收站（可恢复）。不勾选的旧 Mod 保持原样。",
+                 bg=BG, fg=MUTED, font=self.f_small, justify="left").pack(anchor="w", padx=30, pady=(0, 8))
         result: dict = {"v": None}
         def choose(val):
             result["v"] = val
             dlg.destroy()
-        def do_replace():
-            chosen = [nm for v, nm in vars_ if v.get()]
+        def chosen_names() -> list[str]:
+            return [nm for v, nm in vars_ if v.get()]
+        def do_disable():
+            chosen = chosen_names()
             if not chosen:
-                messagebox.showinfo("提示", "请先勾选至少一个要删除的旧 Mod；若想两份都保留，请点「仍然导入（保留旧 Mod）」。", parent=dlg)
+                messagebox.showinfo("提示", "请先勾选至少一个要禁用的旧 Mod；若想两份都保留，请点「仍然导入（保留旧 Mod）」。", parent=dlg)
+                return
+            choose({"action": "replace", "disable_old": chosen})
+        def do_delete():
+            chosen = chosen_names()
+            if not chosen:
+                messagebox.showinfo("提示", "请先勾选至少一个要删除的旧 Mod；若想保留旧 Mod 文件，请点「禁用旧 Mod 并导入新 Mod」。", parent=dlg)
                 return
             choose({"action": "replace", "delete_old": chosen})
         box2 = tk.Frame(dlg, bg=BG)
         box2.pack(fill="x", padx=30, pady=(0, 12))
-        self._btn(box2, "🗑 删除勾选的旧 Mod，并导入新 Mod", do_replace, kind="primary", pady=9, track=False).pack(fill="x", pady=2)
+        self._btn(box2, "⏸ 禁用勾选的旧 Mod，并导入新 Mod（不删除｜可随时切回）", do_disable,
+                  kind="primary", pady=9, track=False).pack(fill="x", pady=2)
+        self._btn(box2, "🗑 删除勾选的旧 Mod，并导入新 Mod（移入 _backups 回收站）", do_delete,
+                  kind="secondary", pady=8, track=False).pack(fill="x", pady=2)
         self._btn(box2, "📥 暂不导入（保留现有 Mod，不做任何改动）", lambda: choose({"action": "skip"}),
                   kind="secondary", pady=8, track=False).pack(fill="x", pady=2)
         self._btn(box2, "➕ 仍然导入（保留旧 Mod，同角色两份可能冲突）", lambda: choose({"action": "allow"}),
@@ -1712,11 +1790,11 @@ class ModMasterApp:
             ("info", "四、为什么还会有人物撕裂 / 变绿？\n"),
             ("body", "· 撕裂：极旧模型（哈希已不在映射表里、顶点数/IB 结构已不兼容 7.2）；报告会标 ⚠️ 需注意项；可回滚后换 7.2 版 mod。\n"
                      "· 变绿：贴图槽位/法线/ORFix 未生效或游戏未重载；确认已 F10，且 mod 内没有残留的旧 ShaderRegex/AGMG 着色器覆盖（见报告警告）。\n"
-                     "· 多个 mod 抢同一个角色：列表里同角色启用多份时会标「⚠同角色」，可到「🧬 角色查重」页签一键禁用或删除多余的那份（一个角色只保留一份）；导入同角色 Mod 时也会弹窗让你选择删除旧版 / 暂不导入。\n\n"),
+                     "· 多个 mod 抢同一个角色：列表里同角色启用多份时会标「⚠同角色」，可到「🧬 角色查重」页签一键禁用或删除多余的那份（一个角色只保留一份）；导入同角色 Mod 时也会弹窗让你选择：禁用旧版并导入新版（不删除，可随时切回）/ 删除旧版 / 暂不导入 / 仍然导入。\n\n"),
             ("info", "五、角色查重与生效检测\n"),
             ("body", "· 角色查重（🧬 页签）：按文件夹名 + INI 内容识别每个 Mod 属于哪个角色 / 模型，列出同角色或同模型的多份 Mod；\n"
-                     "  · 冲突组（同时启用 ≥2 份）= 会互相覆盖，建议只留一份：选中多余的那份点「⏸ 禁用 / 启用」或「🗑 删除所选」；\n"
-                     "  · 删除不会丢文件：整个 Mod 移到 Mods\\_backups\\deleted_<名字>_<时间>\\，想恢复手动移回即可；\n"
+                     "  · 冲突组（同时启用 ≥2 份）= 会互相覆盖，建议只留一份：选中想用的那份点「🔁 切换到此」即可一键切换（启用它、禁用同组其它启用项，不删除文件，可随时切回）；也可点「⏸ 禁用 / 启用」或「🗑 删除所选」；\n"
+                     "  · 删除不会丢文件：整个 Mod 移到 Mods\\_backups\\deleted_<名字>_<时间>\\，想恢复手动移回即可；「⏸ 禁用」更轻——只给活动 INI 加 DISABLED 前缀，Mod 文件和设置都在，随时可重新启用切回；\n"
                      "  · 合规组（只有 1 份启用，其余已禁用）= 无需处理。\n"
                      "· 生效检测（✅ 页签）：读取 GIMI 的 d3d11_log.txt，判断每个 Mod 的 INI 是否被游戏真正加载：\n"
                      "  · ✅ 生效 = 日志里已加载；❌ 未加载 = 启用但日志里没有（未生效）；⏳ 需重启验证 = 启动后改过/刚修过，需 F10 或重启游戏后再检测；\n"

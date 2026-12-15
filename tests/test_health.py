@@ -126,6 +126,104 @@ class TestDuplicateGuard(unittest.TestCase):
         self.assertFalse((config.MODS_DIR / "NahidaNew2").exists())
         self.assertTrue((config.MODS_DIR / "NahidaOld" / "merged.ini").exists())
 
+    def test_duplicate_disable_old_keeps_files_and_can_switch_back(self):
+        # 玩家选择「禁用旧 Mod，启用现在的 Mod」：不删任何文件，之后可在 ModMaster 里来回切换
+        old = _zip(self.base / "NahidaOld.zip", "NahidaOld", "[TextureOverrideA]\nhash = aaaaaaaa\n")
+        new = _zip(self.base / "NahidaNew.zip", "NahidaNew", "[TextureOverrideA]\nhash = bbbbbbbb\n")
+        r1 = pipeline.import_source(old, do_repair=False)
+        self.assertTrue(r1.ok, r1.message + str(r1.errors))
+
+        r2 = pipeline.import_source(new, do_repair=False, duplicate="replace", disable_old=["NahidaOld"])
+        self.assertTrue(r2.ok, r2.message + str(r2.errors))
+        self.assertEqual(r2.mod_name, "NahidaNew")
+        self.assertEqual(r2.disabled_old, ["NahidaOld"])
+        self.assertEqual(r2.deleted_old, [])
+        self.assertIn("已禁用旧 Mod", r2.message)
+        # 旧 Mod 文件全部保留，只把活动 INI 改成 DISABLED_*
+        self.assertTrue((config.MODS_DIR / "NahidaOld" / "DISABLED_merged.ini").exists())
+        self.assertFalse((config.MODS_DIR / "NahidaOld" / "merged.ini").exists())
+        self.assertFalse((config.MODS_DIR / "_backups").exists()
+                         and list((config.MODS_DIR / "_backups").glob("deleted_NahidaOld_*")))
+        self.assertTrue((config.MODS_DIR / "NahidaNew" / "merged.ini").exists())
+
+        # 只剩新 Mod 启用 → 不再有同角色冲突
+        dup = chars.scan_duplicates()
+        self.assertEqual(dup["summary"]["conflict_groups"], 0, dup["groups"])
+        en = {a["name"]: a["enabled"] for a in dup["assignments"]}
+        self.assertTrue(en["NahidaNew"])
+        self.assertFalse(en["NahidaOld"])
+
+        # 玩家在列表里切回旧 Mod：启用旧 Mod、禁用新 Mod（依旧不删任何文件）
+        from modmaster import importer
+        self.assertTrue(importer.set_enabled(config.MODS_DIR / "NahidaOld", True)["ok"])
+        self.assertTrue(importer.set_enabled(config.MODS_DIR / "NahidaNew", False)["ok"])
+        self.assertTrue((config.MODS_DIR / "NahidaOld" / "merged.ini").exists())
+        self.assertTrue((config.MODS_DIR / "NahidaNew" / "DISABLED_merged.ini").exists())
+        dup2 = chars.scan_duplicates()
+        self.assertEqual(dup2["summary"]["conflict_groups"], 0, dup2["groups"])
+        en2 = {a["name"]: a["enabled"] for a in dup2["assignments"]}
+        self.assertTrue(en2["NahidaOld"])
+        self.assertFalse(en2["NahidaNew"])
+
+    def test_duplicate_disable_old_with_delete_old_together(self):
+        # 同一次选择里同时有删除与禁用：各按其结果处理，不重复操作
+        a = _zip(self.base / "NahidaA.zip", "NahidaA", "[TextureOverrideA]\nhash = aaaaaaaa\n")
+        b = _zip(self.base / "NahidaB.zip", "NahidaB", "[TextureOverrideA]\nhash = bbbbbbbb\n")
+        c = _zip(self.base / "NahidaC.zip", "NahidaC", "[TextureOverrideA]\nhash = cccccccc\n")
+        self.assertTrue(pipeline.import_source(a, do_repair=False).ok)
+        self.assertTrue(pipeline.import_source(b, do_repair=False, duplicate="off").ok)
+        r = pipeline.import_source(c, do_repair=False, duplicate="replace",
+                                   delete_old=["NahidaA"], disable_old=["NahidaB"])
+        self.assertTrue(r.ok, r.message + str(r.errors))
+        self.assertEqual(r.deleted_old, ["NahidaA"])
+        self.assertEqual(r.disabled_old, ["NahidaB"])
+        self.assertFalse((config.MODS_DIR / "NahidaA").exists())
+        self.assertTrue((config.MODS_DIR / "NahidaB" / "DISABLED_merged.ini").exists())
+        self.assertTrue((config.MODS_DIR / "NahidaC" / "merged.ini").exists())
+
+
+class TestDisableMod(unittest.TestCase):
+    def setUp(self):
+        self.base = _make_env("disable")
+
+    def tearDown(self):
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def _make_mod(self, name: str) -> Path:
+        p = config.MODS_DIR / name
+        p.mkdir(parents=True)
+        (p / "merged.ini").write_text("[TextureOverrideA]\nhash = aaaaaaaa\n", encoding="utf-8")
+        return p
+
+    def test_disable_keeps_files_and_is_idempotent(self):
+        self._make_mod("KleeMod")
+        r = pipeline.disable_mod("KleeMod")
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(r["changed"])
+        self.assertIn("已禁用", r["message"])
+        self.assertTrue((config.MODS_DIR / "KleeMod" / "DISABLED_merged.ini").exists())
+        self.assertFalse((config.MODS_DIR / "KleeMod" / "merged.ini").exists())
+        # 再禁用一次：幂等，不报错、不再改文件
+        r2 = pipeline.disable_mod("KleeMod")
+        self.assertTrue(r2["ok"], r2)
+        self.assertFalse(r2["changed"])
+        self.assertIn("已是禁用状态", r2["message"])
+        # 启用回来（切回）→ 原 INI 恢复，文件始终都在
+        from modmaster import importer
+        self.assertTrue(importer.set_enabled(config.MODS_DIR / "KleeMod", True)["ok"])
+        self.assertTrue((config.MODS_DIR / "KleeMod" / "merged.ini").exists())
+
+    def test_disable_mod_safety_refusals(self):
+        self._make_mod("KleeMod")
+        outside = self.base / "OutsideMod"
+        outside.mkdir()
+        (outside / "merged.ini").write_text("[TextureOverrideA]\nhash = aaaaaaaa\n", encoding="utf-8")
+        for target in ("NoSuchMod", str(outside), str(config.MODS_DIR), str(config.MODS_DIR / "_backups"), ""):
+            r = pipeline.disable_mod(target)
+            self.assertFalse(r["ok"], f"不应允许禁用：{target!r}")
+        self.assertTrue(outside.exists(), "Mods 之外的目录绝不能被动")
+        self.assertTrue((config.MODS_DIR / "KleeMod" / "merged.ini").exists(), "拒绝时应不改动原 Mod")
+
 
 class TestDeleteMod(unittest.TestCase):
     def setUp(self):

@@ -48,6 +48,7 @@ class ImportResult:
     needs_duplicate: bool = False
     duplicate_info: dict = field(default_factory=dict)
     deleted_old: list[str] = field(default_factory=list)  # 查重后移除的旧 Mod（移入 _backups）
+    disabled_old: list[str] = field(default_factory=list)  # 查重后禁用的旧 Mod（文件保留，可随时启用切回）
     plans: list[dict] = field(default_factory=list)  # 导入前预览（未安装/修复时）
     report_md: str = ""     # 最近生成的修复报告（Markdown 文件路径）
     report_json: str = ""   # 最近生成的修复报告（JSON 文件路径）

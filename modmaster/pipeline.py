@@ -629,6 +629,51 @@ def delete_mod(
             "message": f"已移除 {target.name}（移入回收站 _backups，可手动移回）" + (f"；{reason}" if reason else "")}
 
 
+def disable_mod(
+    name_or_path: str | Path,
+    mods_dir: Path | str | None = None,
+    reason: str = "",
+) -> dict:
+    """禁用一个已安装 Mod：只把活动 INI 改名为 `DISABLED_*`，文件全部保留，可随时再启用。
+
+    与 delete_mod 相同的安全边界（只允许 Mods 顶层普通 Mod 目录）；已禁用时幂等返回 changed=False。
+    返回 {ok, name, changed, message}。
+    """
+    md = Path(mods_dir) if mods_dir else config.MODS_DIR
+    target: Path | None = None
+    p = Path(name_or_path)
+    if p.is_dir():
+        target = p
+    else:
+        cand = md / str(name_or_path)
+        if cand.is_dir():
+            target = cand
+    if target is None or not target.is_dir():
+        return {"ok": False, "name": str(name_or_path), "changed": False, "message": "Mod 不存在"}
+    try:
+        target_res = target.resolve()
+        md_res = md.resolve()
+    except OSError as exc:
+        return {"ok": False, "name": target.name, "changed": False, "message": f"路径解析失败：{exc}"}
+    if target_res.parent != md_res or target.name in config.RESERVED_MOD_DIRS or target.name.startswith("."):
+        return {"ok": False, "name": target.name, "changed": False,
+                "message": "拒绝操作：只允许禁用 Mods 下的普通 Mod 目录"}
+    try:
+        if not scanner.has_active_ini(target):
+            return {"ok": True, "name": target.name, "changed": False,
+                    "message": f"{target.name} 已是禁用状态（没有活动 INI）"}
+        importer = _load_module("importer")
+        res = importer.set_enabled(target, False)
+    except Exception as exc:
+        return {"ok": False, "name": target.name, "changed": False, "message": f"禁用失败：{exc}"}
+    if not res.get("ok"):
+        return {"ok": False, "name": target.name, "changed": False,
+                "message": f"禁用失败：{res.get('message', '')}"}
+    changed = bool(res.get("changed"))
+    return {"ok": True, "name": target.name, "changed": changed,
+            "message": f"已禁用 {target.name}（文件保留，可随时重新启用）" + (f"；{reason}" if reason else "")}
+
+
 def import_source(
     source: Path | str,
     mods_dir: Path | str | None = None,
@@ -640,6 +685,7 @@ def import_source(
     keep_work: bool = False,
     duplicate: str = "ask",
     delete_old: Sequence[str] | None = None,
+    disable_old: Sequence[str] | None = None,
 ) -> ImportResult:
     """一键导入：压缩包/文件夹/INI → 解压 → 定位 mod → 查重 → 智能修复 → 安装到 Mods。
 
@@ -647,7 +693,8 @@ def import_source(
     - duplicate="ask"：若新 Mod 与已安装 Mod 同角色 / 同模型，返回 needs_duplicate=True 与
       duplicate_info（含新 Mod 角色、冲突的已安装 Mod 列表），不安装、不改动任何文件；
     - duplicate="skip"：同上，但直接返回“已暂不导入”；
-    - duplicate="replace"：跳过预检，按 delete_old 在安装成功后移除列出的旧 Mod（移入 _backups）；
+    - duplicate="replace"：跳过预检，安装成功后按 delete_old 移除旧 Mod（移入 _backups 回收站），
+      或按 disable_old 禁用旧 Mod（只改 INI 名、文件保留，可在列表里随时启用切回）；
     - duplicate="off" / "allow"：不做查重，允许同角色多份。
     """
     config.ensure_dirs()
@@ -713,7 +760,7 @@ def import_source(
 
         # 角色 / 模型查重（同角色已有 Mod → 让用户选择删旧或暂不导入）
         target_names = {nm for _, nm, _ in plan_items}
-        dup_exclude = set(target_names) | {str(x) for x in (delete_old or ())}
+        dup_exclude = set(target_names) | {str(x) for x in (delete_old or ())} | {str(x) for x in (disable_old or ())}
         if duplicate in ("ask", "skip"):
             try:
                 from . import chars as chars_mod
@@ -840,6 +887,20 @@ def import_source(
                 res.warnings.append(f"旧 Mod {old_name} 未移除：{dr.get('message')}")
         res.deleted_old = deleted_old
 
+        # 按用户查重选择：禁用旧 Mod（不删除文件，只停用 INI，玩家可在列表里随时启用切回）
+        disabled_old: list[str] = []
+        for old_name in (disable_old or ()):
+            old_name = str(old_name)
+            if old_name in deleted_old or any(Path(ip).name == old_name for ip in installed_paths):
+                continue
+            dr = disable_mod(old_name, md, reason="导入新 Mod 时按查重结果禁用")
+            if dr.get("ok"):
+                if dr.get("changed"):
+                    disabled_old.append(old_name)
+            else:
+                res.warnings.append(f"旧 Mod {old_name} 未禁用：{dr.get('message')}")
+        res.disabled_old = disabled_old
+
         res.plans = plans_preview
         res.installed = installed_paths
         res.actions = all_actions
@@ -861,6 +922,9 @@ def import_source(
             res.message = f"已导入 {len(installed_paths)} 个 mod：自动修复 {fixed} 项" + (f"，{warns} 项需注意" if warns else "")
             if deleted_old:
                 res.message += f"；已移除旧 Mod：{', '.join(deleted_old)}"
+            if disabled_old:
+                res.message += (f"；已禁用旧 Mod：{', '.join(disabled_old)}"
+                                "（旧 Mod 文件保留，可在列表里启用它切回）")
         elif not res.message:
             res.message = res.errors[0] if res.errors else "导入失败"
         _emit(progress, "import", res.message, res.mod_name, 1.0)
@@ -878,6 +942,7 @@ def import_many(
     progress: ProgressFn = None,
     duplicate: str = "ask",
     delete_old: Sequence[str] | None = None,
+    disable_old: Sequence[str] | None = None,
 ) -> list[ImportResult]:
     """批量导入多个来源（拖入多个文件/文件夹）。"""
     out: list[ImportResult] = []
@@ -886,7 +951,7 @@ def import_many(
         _emit(progress, "import", f"导入 {s.name}（{i + 1}/{len(srcs)}）", s.name, i / max(1, len(srcs)))
         try:
             r = import_source(s, mods_dir=mods_dir, conflict=conflict, do_repair=do_repair, progress=progress,
-                              duplicate=duplicate, delete_old=delete_old)
+                              duplicate=duplicate, delete_old=delete_old, disable_old=disable_old)
         except Exception as exc:
             r = ImportResult(source=str(s), ok=False, message=f"导入异常：{exc}", errors=[str(exc)])
         out.append(r)
