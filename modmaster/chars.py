@@ -5,7 +5,7 @@
 2. Mod 内容：活动 INI 文本、INI 文件名与 include 引用、全部文件/目录相对名
    （camelCase 拆分、去分隔符小写后做别名子串计数，上限 +6）。
 
-查重：识别出的角色相同，或活动 INI 中的模型 hash 高度重合 → 判定为重复。
+查重：识别出的角色相同（仅双方都是高置信度时成立），或活动 INI 中的模型 hash 高度重合 → 判定为重复。
 """
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ CHARACTERS: list[dict] = [
        "Raiden", "RaidenShogun", "ライデン", "라이덴"),
     _c("itto", "荒泷一斗", "Arataki Itto", "一斗", "荒瀧一斗", "Itto", "イト", "이토"),
     _c("shinobu", "久岐忍", "Kuki Shinobu", "久岐忍", "Shinobu", "クキ", "시노부"),
-    _c("yae", "八重神子", "Yae Miko", "八重神子", "八重", "神子", "YaeMiko", "ヤエ", "야에"),
+    _c("yae", "八重神子", "Yae Miko", "八重神子", "八重", "神子", "YaeMiko", "yae", "ヤエ", "야에"),
     _c("ayato", "神里绫人", "Kamisato Ayato", "绫人", "綾人", "Ayato", "アヤト", "아야토"),
     _c("yelan", "夜兰", "Yelan", "夜蘭", "イェラン", "예란"),
     _c("yunjin", "云堇", "Yun Jin", "雲堇", "YunJin", "ウンキン", "윤진"),
@@ -117,6 +117,14 @@ CHARACTERS: list[dict] = [
     _c("iansan", "伊安珊", "Iansan", "イアンサン", "이안산"),
     _c("escoffier", "爱可菲", "Escoffier", "愛可菲", "エスコフィエ", "에스코피에"),
     _c("skirk", "丝柯克", "Skirk", "絲柯克", "スカーク", "스커크"),
+    # 挪德卡莱 / 新版本角色（6.x–7.x）
+    _c("odette", "奥黛塔", "Odette", "奧黛塔", "オデット", "오데트"),
+    _c("vesna", "薇斯纳", "Vesna", "薇斯納", "ヴェスナ", "베스나"),
+    _c("durin", "杜林", "Durin", "두린", "듀린", "デュリン"),
+    _c("flins", "菲林斯", "Flins", "フィリンス"),
+    _c("aino", "爱诺", "Aino", "愛諾", "アイノ", "아이노"),
+    _c("helia", "赫丽娅", "Helia", "赫麗婭", "ヘリア", "헬리아"),
+    _c("linnea", "莉奈娅", "Linnea", "莉奈婭", "リンネア", "리네아"),
     # 愚人众 / 其他常见 mod 角色名
     _c("rhinedottir", "莱茵多特", "Rhinedottir", "萊茵多特", "莱茵", "ラインドット", "라인도트"),
     _c("dottore", "多托雷", "Dottore", "博士", "Il Dottore", "ドットーレ", "도토레"),
@@ -157,15 +165,22 @@ for _ch in CHARACTERS:
 
 
 def _evidence(root: Path) -> str:
-    """收集用于角色识别的文本证据：相对路径名（含禁用文件）+ 活动 INI 文本。"""
+    """收集用于角色识别的文本证据：相对路径名（含禁用文件）+ 活动 INI 文本。
+
+    隐藏文件/目录（名字以 ``.`` 开头，例如分享站写入的 ``.nahidamd`` 标记、
+    ``.modmaster_state.json``）与角色无关，不计入证据——曾因这类文件里恰好
+    含有角色名片段，把多个不同 Mod 误判成同一个角色。
+    """
     parts: list[str] = []
     try:
         for p in scanner.walk_files(root, include_disabled=True, max_depth=4):
             try:
-                rel = p.relative_to(root).as_posix()
+                rel_parts = p.relative_to(root).parts
             except ValueError:
-                rel = p.name
-            parts.append(rel)
+                rel_parts = (p.name,)
+            if any(part.startswith(".") for part in rel_parts):
+                continue
+            parts.append("/".join(rel_parts))
     except OSError:
         pass
     for ini in scanner.iter_active_inis(root):
@@ -242,10 +257,22 @@ def identify(names: Iterable[str] | str, root: Path | str | None = None) -> dict
     top = cands[0]
     if top["folder_score"] > 0 or top["content_hits"] >= 3:
         conf = "high"
-    elif top["content_hits"] >= 1:
+    elif top["content_hits"] >= 2:
         conf = "medium"
     else:
         conf = "low"
+    if conf == "low":
+        # 只有 1 处弱提及（某个无关文件/文本里恰好出现角色名）：证据不足，不指定
+        # 角色，避免把不同角色误判成同一个人。
+        return {
+            "char_id": None, "name": "未识别角色", "en": "", "label": "未识别角色",
+            "score": top["score"], "confidence": "low",
+            "reasons": [f"弱证据（仅 1 处提及「{top['name']}」），未识别"],
+            "candidates": [
+                {"char_id": c["char_id"], "name": c["name"], "score": c["score"]}
+                for c in cands[:3]
+            ],
+        }
     out = {k: v for k, v in top.items() if not k.startswith("_")}
     out["confidence"] = conf
     out["candidates"] = [
@@ -344,7 +371,9 @@ def scan_duplicates(mods_dir: Path | str | None = None) -> dict:
         for j in range(i + 1, n):
             a, b = metas[i], metas[j]
             reasons: list[str] = []
-            if a["char_id"] and a["char_id"] == b["char_id"]:
+            if (a["char_id"] and a["char_id"] == b["char_id"]
+                    and a["char"].get("confidence") == "high"
+                    and b["char"].get("confidence") == "high"):
                 reasons.append(f"同角色：{a['char_name']} {a['char'].get('en', '')}".strip())
             inter = _hash_overlap(a["hashes"], b["hashes"])
             if inter:
@@ -467,7 +496,9 @@ def find_import_duplicates(
             continue
         m = _mod_meta(p)
         reasons: list[str] = []
-        if new_char.get("char_id") and new_char["char_id"] == m["char_id"]:
+        if (new_char.get("char_id") and new_char["char_id"] == m["char_id"]
+                and new_char.get("confidence") == "high"
+                and m["char"].get("confidence") == "high"):
             reasons.append(f"同角色：{new_char['name']} {new_char.get('en', '')}".strip())
         inter = _hash_overlap(new_hashes, m["hashes"])
         if inter:

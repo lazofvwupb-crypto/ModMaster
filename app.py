@@ -34,7 +34,7 @@ from modmaster import chars, config, effective, gimipatch, keybinds, pipeline, s
 from modmaster.models import ImportResult
 
 APP_TITLE = "ModMaster · 原神 Mod 智能修复大师"
-VERSION = "1.1.9"
+VERSION = "1.1.10"
 
 # ---- 配色 ----
 BG = "#0d1117"
@@ -2132,7 +2132,8 @@ class ModMasterApp:
                      "· 变绿：贴图槽位/法线/ORFix 未生效或游戏未重载；确认已 F10，且 mod 内没有残留的旧 ShaderRegex/AGMG 着色器覆盖（见报告警告）。\n"
                      "· 多个 mod 抢同一个角色：列表里同角色启用多份时会标「⚠同角色」，可到「🧬 角色查重」页签一键禁用或删除多余的那份（一个角色只保留一份）；导入同角色 Mod 时也会弹窗让你选择：禁用旧版并导入新版（不删除，可随时切回）/ 删除旧版 / 暂不导入 / 仍然导入。\n\n"),
             ("info", "五、角色查重与生效检测\n"),
-            ("body", "· 角色查重（🧬 页签）：按文件夹名 + INI 内容识别每个 Mod 属于哪个角色 / 模型，列出同角色或同模型的多份 Mod；\n"
+            ("body", "· 角色查重（🧬 页签）：按文件夹名 + INI/文件名内容识别每个 Mod 属于哪个角色 / 模型，列出同角色或同模型的多份 Mod；\n"
+                     "  · 识别规则（v1.1.10）：隐藏文件（如 `.nahidamd`、`.modmaster_state.json`）不计入证据；文本里只出现 1 处角色名不算识别；同角色分组只在双方都是高置信度（文件夹名命中或内容 ≥3 处）时成立；已内置 6.x–7.x 新角色（杜林 Durin、奥黛塔 Odette、薇斯纳 Vesna、菲林斯 Flins、爱诺 Aino、赫丽娅 Helia、莉奈娅 Linnea 等）；\n"
                      "  · 冲突组（同时启用 ≥2 份）= 会互相覆盖，建议只留一份：选中想用的那份点「🔁 切换到此」即可一键切换（启用它、禁用同组其它启用项，不删除文件，可随时切回）；也可点「⏸ 禁用 / 启用」或「🗑 删除所选」；\n"
                      "  · 删除不会丢文件：整个 Mod 移到 Mods\\_backups\\deleted_<名字>_<时间>\\，想恢复手动移回即可；「⏸ 禁用」更轻——只给活动 INI 加 DISABLED 前缀，Mod 文件和设置都在，随时可重新启用切回；\n"
                      "  · 合规组（只有 1 份启用，其余已禁用）= 无需处理。\n"
