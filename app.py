@@ -30,11 +30,11 @@ except Exception:
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from modmaster import chars, config, effective, keybinds, pipeline, scanner
+from modmaster import chars, config, effective, gimipatch, keybinds, pipeline, scanner
 from modmaster.models import ImportResult
 
 APP_TITLE = "ModMaster · 原神 Mod 智能修复大师"
-VERSION = "1.1.8"
+VERSION = "1.1.9"
 
 # ---- 配色 ----
 BG = "#0d1117"
@@ -287,6 +287,7 @@ class ModMasterApp:
         for i, (txt, cmd) in enumerate([
             ("📝 INI 智能编辑器", self.on_open_ini_editor),
             ("↩ 备份与回滚", self.on_show_backups),
+            ("🩹 顶点上限扩容", self.on_vertex_limit),
             ("📂 打开 Mods 目录", self.on_open_mods_dir),
             ("🧾 打开报告目录", self.on_open_report_dir),
             ("❓ 使用说明", self.on_help),
@@ -2006,6 +2007,91 @@ class ModMasterApp:
         self._btn(btns, "关闭", win.destroy, kind="ghost", pady=7, track=False).pack(side="right")
         load()
 
+    def on_vertex_limit(self) -> None:
+        """GIMI 加载器顶点上限（8.8MB ↔ 15.2MB）扩容 / 恢复。"""
+        if self.busy:
+            return
+        win = tk.Toplevel(self.root)
+        win.title("GIMI 顶点上限扩容 · ModMaster")
+        win.configure(bg=BG)
+        w, h = 780, 540
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        win.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+        win.transient(self.root)
+        tk.Label(win, text="🩹 GIMI 顶点上限扩容（撕裂 / 缺件）", bg=BG, fg=TEXT, font=(FONT, 14, "bold")).pack(anchor="w", padx=18, pady=(14, 8))
+        card = tk.Frame(win, bg=CARD)
+        card.pack(fill="both", expand=True, padx=18, pady=(0, 10))
+        st_lbl = tk.Label(card, text="", bg=CARD, fg=TEXT, font=self.f_body, justify="left", anchor="w", wraplength=700)
+        st_lbl.pack(fill="x", padx=14, pady=(12, 6))
+        big_lbl = tk.Label(card, text="", bg=CARD, fg=MUTED, font=self.f_small, justify="left", anchor="w", wraplength=700)
+        big_lbl.pack(fill="x", padx=14, pady=(0, 6))
+        det = tk.Text(card, bg=CARD2, fg=TEXT, relief="flat", wrap="word", font=self.f_small, height=9, padx=10, pady=8)
+        det.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        det.configure(state="disabled")
+        btns = tk.Frame(win, bg=BG)
+        btns.pack(fill="x", padx=18, pady=(0, 12))
+
+        def render() -> None:
+            st = gimipatch.loader_status()
+            state = st.get("state")
+            color = {"legacy": YELLOW, "raised": GREEN_T, "unknown": MUTED, "missing": RED, "error": RED}.get(state, TEXT)
+            st_lbl.configure(text=st.get("message", ""), fg=color)
+            oversized = gimipatch.oversized_mods()
+            if oversized:
+                txt = "顶点数超过 220,000 的 Mod：" + "、".join(
+                    f"{d['name']}（{d['max_vertices']:,} 顶点）" for d in oversized)
+            else:
+                txt = "当前没有顶点数超过 220,000 的 Mod。"
+            big_lbl.configure(text=txt)
+            det.configure(state="normal")
+            det.delete("1.0", "end")
+            state_txt = {"legacy": "原版 8.8MB（220,000 顶点）", "raised": "已扩容 15.2MB（380,000 顶点）",
+                         "unknown": "未识别（新版 DLL / XXMI，无需处理）", "missing": "找不到 d3d11.dll",
+                         "error": "读取失败"}.get(state, str(state))
+            lines = [
+                f"d3d11.dll：{st.get('path', '')}",
+                f"当前状态：{state_txt}",
+                f"备份文件：{st.get('backup_path', '')}（{'存在' if st.get('backup_exists') else '无'}）",
+                "",
+                "说明：GIMI 自带的 3DMigoto 1.3.16 只认旧的 VertexLimitRaise 写法，蒙皮缓冲上限 8.8MB（220,000 顶点 × 40 字节）；",
+                "顶点数超过 220,000 的 Mod（如 298,161 顶点的 Odette）在 GIMI 下会：高顶点号部件整块消失（头饰 / 裙摆 / 飘带 / 鞋）、",
+                "跨上限的三角形被拉到原点 →「向中心放射状撕裂」。扩容到 15.2MB（380,000 顶点）即可，等价于换 XXMI 新版 DLL。",
+                "修改 d3d11.dll 前会先备份为 d3d11.dll.bak-orig-8800000；游戏运行时 DLL 被占用，请先退出游戏再操作。",
+            ]
+            det.insert("end", "\n".join(lines))
+            det.configure(state="disabled")
+            patch_btn.configure(state=("normal" if state == "legacy" else "disabled"))
+            restore_btn.configure(state=("normal" if state == "raised" else "disabled"))
+
+        def do_patch() -> None:
+            res = gimipatch.patch_loader()
+            self._log(f"顶点上限扩容：{res.get('message', '')}")
+            if not res.get("ok"):
+                messagebox.showwarning("提示", res.get("message", "扩容失败"), parent=win)
+            else:
+                messagebox.showinfo("完成", res.get("message", "已扩容"), parent=win)
+            render()
+            self.refresh_mods()
+
+        def do_restore() -> None:
+            if not messagebox.askyesno("恢复原版", "确定把 GIMI 的 d3d11.dll 恢复为原版 8.8MB 上限吗？\n（顶点数超过 220,000 的 Mod 会重新缺件 / 撕裂）", parent=win):
+                return
+            res = gimipatch.restore_loader()
+            self._log(f"顶点上限恢复：{res.get('message', '')}")
+            if not res.get("ok"):
+                messagebox.showwarning("提示", res.get("message", "恢复失败"), parent=win)
+            else:
+                messagebox.showinfo("完成", res.get("message", "已恢复"), parent=win)
+            render()
+            self.refresh_mods()
+
+        patch_btn = self._btn(btns, "🩹 扩容到 15.2MB（380,000 顶点）", do_patch, kind="green", pady=7, track=False)
+        patch_btn.pack(side="left", padx=(0, 8))
+        restore_btn = self._btn(btns, "↩ 恢复原版 8.8MB", do_restore, kind="secondary", pady=7, track=False)
+        restore_btn.pack(side="left", padx=(0, 8))
+        self._btn(btns, "关闭", win.destroy, kind="ghost", pady=7, track=False).pack(side="right")
+        render()
+
     def on_help(self) -> None:
         win = tk.Toplevel(self.root)
         win.title("使用说明")
@@ -2030,6 +2116,7 @@ class ModMasterApp:
             ("info", "二、它会自动做什么\n"),
             ("body", "· 哈希修复：把旧版本哈希映射到 7.2（4.1/4.3/4.4-4.7/5.4/7.2 映射表；4.1 角色还会重映射 blend 顶点组——合并包 / 多版本子目录里的 *blend*.buf 也会递归查找一起处理，避免 4.1 老 Mod 人物撕裂）。\n"
                      "· 撕裂修复：补全/修正 VertexLimitRaise 的 override_vertex_count、override_byte_stride；检查 Position/Blend/Texcoord/IB 资源缺失与 stride 异常。\n"
+                     "· 顶点上限（GIMI 旧加载器撕裂）：GIMI 自带 3DMigoto 1.3.16 只认旧的 VertexLimitRaise 写法，蒙皮缓冲上限 8.8MB（220,000 顶点 × 40 字节）；顶点数超过 220,000 的 Mod（如 298,161 顶点的 Odette）会整块部件消失（头饰 / 裙摆 / 飘带 / 鞋）、跨上限的三角形被拉到原点 →「向中心放射状撕裂」。扫描时会提示 ⚠；修复时会自动把 GIMI\\d3d11.dll 的顶点上限扩容到 15.2MB（380,000 顶点，先备份 d3d11.dll.bak-orig-8800000），效果等价于换 XXMI Launcher 的新版 DLL；也可在「更多工具 → 🩹 顶点上限扩容」里手动扩容 / 恢复原版。\n"
                      "· INI 智能编辑：识别同一 Mod 里多个活动 INI 覆盖同一模型 hash 的冲突（保留主 INI、其余改名 DISABLED 并备份）；检测旧槽位/旧 AGMG 写法；重复 section 等。\n"
                      "· 防变绿 / ORFix：把旧版贴图绑定规范化到 7.2 约定（ps-t0=NormalMap、ps-t1=Diffuse、ps-t2=LightMap），补 `run = CommandList\\global\\ORFix\\ORFix`；多形态包（if / else 多分支）逐分支补全、并清理多余的总调用；只把材质槽 ps-t0..ps-t9 当作绑定（ps-t69 TexFx / ps-t70 outline 不算），已有 ORFix 不再重复补、重复调用清成一条（ORFIX-DUP）；ORFix 材质修复；缺少法线时生成平法线。\n\n"),
             ("info", "三、安全与回滚\n"),
@@ -2039,6 +2126,7 @@ class ModMasterApp:
                      "· 每次修复/导入都会写 Markdown 报告到 reports\\ 目录。\n\n"),
             ("info", "四、为什么还会有人物撕裂 / 变绿？\n"),
             ("body", "· 撕裂：极旧模型（哈希已不在映射表里、顶点数/IB 结构已不兼容 7.2）；报告会标 ⚠️ 需注意项；可回滚后换 7.2 版 mod。\n"
+                     "· 顶点数超过 22 万的大 Mod 在 GIMI 旧加载器下会缺件 / 向中心放射状撕裂（见上「顶点上限」）；v1.1.9 起自动把 d3d11.dll 上限扩容到 15.2MB，也可在「🩹 顶点上限扩容」里手动扩容 / 恢复。\n"
                      "· 4.1 时代老 Mod 的顶点组编号与 7.2 不同，必须把 Blend 缓冲按角色表重映射（如宁光 Ningguang Base、安柏 Amber Global 等）；合并包（merged.ini 在包根、Blend 在版本子目录里）旧版只在 INI 同目录找 blend 会漏掉——v1.1.7 起递归整包查找并重映射，报告会写「已重映射 4.1 顶点组（角色名）：N 个 blend 文件」。\n"
                      "· 同一 Mod 的多个版本（v1 / v2 / v3 / v4）被同时启用：它们覆盖相同的模型哈希、互相覆盖绘制，游戏内表现为撕裂 / 错乱——只启用一个版本即可（多版本包导入时已自动合并为一个文件夹并只启用默认版本；已分开成多个文件夹的可选中后逐个用「⏸ 禁用」只留一个，或用「🔀 切换版本」）。\n"
                      "· 变绿：贴图槽位/法线/ORFix 未生效或游戏未重载；确认已 F10，且 mod 内没有残留的旧 ShaderRegex/AGMG 着色器覆盖（见报告警告）。\n"

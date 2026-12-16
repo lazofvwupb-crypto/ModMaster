@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
-from . import config, fsutil, scanner
+from . import config, fsutil, gimipatch, scanner
 from .models import Action, ImportResult
 
 # (模块名, 展示名) —— 执行顺序
@@ -165,6 +165,29 @@ def plan_mod(mod_root: Path | str, modules: Sequence[str] | None = None, progres
                 (mod_root / rel).unlink()
             except OSError:
                 pass
+    # GIMI 旧加载器顶点上限：顶点数 > 220,000 的 Mod 在 GIMI 1.3.16 下会缺件 / 向中心放射状撕裂
+    try:
+        vinfo = gimipatch.mod_vertex_info(mod_root)
+        vmax = int(vinfo.get("max", 0))
+        if vmax > gimipatch.GIMI_LEGACY_VERTEX_LIMIT:
+            lst = gimipatch.loader_status()
+            if lst.get("state") == "legacy":
+                all_actions.append({
+                    "kind": "info", "rule": "GIMI-VTX-LIMIT",
+                    "title": f"顶点数 {vmax:,} 超过 GIMI 加载器上限 {gimipatch.GIMI_LEGACY_VERTEX_LIMIT:,} → 会缺件 / 撕裂",
+                    "detail": ("该 Mod 顶点数超过 GIMI 自带 3DMigoto 1.3.16 的 VertexLimitRaise 上限"
+                               f"（8.8MB = {gimipatch.GIMI_LEGACY_VERTEX_LIMIT:,} 顶点 × {gimipatch.GIMI_BYTES_PER_VERTEX} 字节）："
+                               "顶点号超过上限的部件会消失，跨上限的三角形被拉到原点，表现为缺件和「向中心放射状撕裂」。\n"
+                               "修复时会自动把 GIMI\\d3d11.dll 的顶点上限扩容到 15.2MB（380,000 顶点，先备份 d3d11.dll.bak-orig-8800000，"
+                               "可在「更多工具 → 🩹 顶点上限扩容」里恢复）；也可以改用 XXMI Launcher 自带的新版 DLL（原生支持 override_vertex_count）。"),
+                    "files": [], "severity": "warn", "applied": False, "error": "",
+                })
+    except Exception as exc:
+        all_actions.append({
+            "kind": "info", "rule": "GIMI-VTX-ERR", "title": "GIMI 顶点上限检查失败",
+            "detail": f"{type(exc).__name__}: {exc}", "files": [], "severity": "warn",
+            "applied": False, "error": str(exc),
+        })
     return all_actions
 
 
@@ -229,6 +252,33 @@ def _run_repair(
     # ORFix 会把报告/自身备份写进 mod 目录：统一挪到备份目录的 _orfix_meta，保持 Mods 干净
     _stash_orfix_artifacts(mod_root, paths_before, backup_dir)
     _emit(progress, "repair", "校验收尾…", label or mod_root.name, 0.95)
+
+    # 顶点上限：Mod 顶点数超过 GIMI 旧加载器上限时，自动给 GIMI d3d11.dll 扩容（全局一次、幂等、先备份）
+    try:
+        vinfo = gimipatch.mod_vertex_info(mod_root)
+        if int(vinfo.get("max", 0)) > gimipatch.GIMI_LEGACY_VERTEX_LIMIT and gimipatch.loader_status().get("state") == "legacy":
+            _emit(progress, "repair", "扩容 GIMI 顶点上限（8.8MB → 15.2MB）…", label or mod_root.name, 0.94)
+            res = gimipatch.patch_loader()
+            if res.get("ok"):
+                actions.append({
+                    "kind": "info", "rule": "GIMI-VTX-PATCH",
+                    "title": "GIMI 加载器顶点上限已扩容：8.8MB → 15.2MB（380,000 顶点）",
+                    "detail": res.get("message", ""), "files": [], "severity": "fix",
+                    "applied": True, "error": "",
+                })
+            else:
+                actions.append({
+                    "kind": "info", "rule": "GIMI-VTX-PATCH-FAIL",
+                    "title": "GIMI 加载器顶点上限扩容失败（超过 220,000 顶点的 Mod 会缺件 / 撕裂）",
+                    "detail": res.get("message", ""), "files": [], "severity": "warn",
+                    "applied": False, "error": res.get("message", ""),
+                })
+    except Exception as exc:
+        actions.append({
+            "kind": "info", "rule": "GIMI-VTX-ERR", "title": "GIMI 顶点上限扩容失败",
+            "detail": f"{type(exc).__name__}: {exc}", "files": [], "severity": "warn",
+            "applied": False, "error": str(exc),
+        })
 
     # 计算实际变更与新建文件
     changed: list[str] = []
