@@ -207,5 +207,117 @@ class TestImportDuplicates(unittest.TestCase):
         self.assertTrue(any("同角色" in r for m in info["matches"] for r in m["reasons"]))
 
 
+class TestHashAndOverride(unittest.TestCase):
+    """v1.1.11：模型哈希指纹 + 手动标记 + 词典补全。"""
+
+    def setUp(self):
+        self.base = _make_env("hash")
+        self.mods = self.base / "Mods"
+        self.mods.mkdir(parents=True, exist_ok=True)
+        self._old_mods = config.MODS_DIR
+        config.MODS_DIR = self.mods
+
+    def tearDown(self):
+        config.MODS_DIR = self._old_mods
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def test_hash_index_and_chain(self):
+        idx = chars.hash_character_index()
+        self.assertIn("ningguang", idx.get("f9e1b52b", set()))
+        self.assertIn("odette", idx.get("6e92bf69", set()))
+        # 旧哈希经 GIFix 映射链推到 7.2
+        self.assertEqual(chars._chain_hash("e4fc5902"), "4c2f9a0a")
+        self.assertEqual(chars._chain_hash("55b43e99"), "f9e1b52b")
+
+    def test_hash_identifies_character_high(self):
+        d = _mkmod(self.base, "ModHashNing", "[TextureOverrideNingguangVertexLimitRaise]\nhash = 4c2f9a0a\n")
+        ch = chars.identify(["ModHashNing"], d)
+        self.assertEqual(ch["char_id"], "ningguang", ch)
+        self.assertEqual(ch["confidence"], "high", ch)
+        self.assertTrue(any("哈希" in r for r in ch["reasons"]), ch["reasons"])
+
+    def test_old_hash_chain_identifies_character(self):
+        # 4.1 时代老哈希（e4fc5902 → 6d197625 → 4c2f9a0a 宁光）
+        d = _mkmod(self.base, "ModOldNing", "[TextureOverrideNingguangVertexLimitRaise]\nhash = e4fc5902\n")
+        ch = chars.identify(["ModOldNing"], d)
+        self.assertEqual(ch["char_id"], "ningguang", ch)
+        self.assertEqual(ch["confidence"], "high", ch)
+
+    def test_new_char_hash_identifies_odette(self):
+        d = _mkmod(self.base, "ModX", "[TextureOverrideOdetteBodyVertexLimitRaise]\nhash = 919d78ee\n")
+        ch = chars.identify(["ModX"], d)
+        self.assertEqual(ch["char_id"], "odette", ch)
+        self.assertEqual(ch["confidence"], "high", ch)
+
+    def test_unknown_hash_not_identified(self):
+        d = _mkmod(self.base, "ModZ", "[TextureOverrideA]\nhash = deadbeef\n")
+        ch = chars.identify(["ModZ"], d)
+        self.assertIsNone(ch["char_id"], ch)
+        self.assertIn(ch["confidence"], ("low", "none"), ch)
+
+    def test_manual_override_wins_and_clears(self):
+        d = _mkmod(self.base, "ModNoName", "[TextureOverrideA]\nhash = deadbeef\n")
+        ch = chars.identify(["ModNoName"], d)
+        self.assertIsNone(ch["char_id"], ch)
+        chars.set_character_override(d, "odette")
+        self.assertEqual(chars.get_character_override(d), "odette")
+        ch = chars.identify(["ModNoName"], d)
+        self.assertEqual(ch["char_id"], "odette", ch)
+        self.assertEqual(ch["confidence"], "high", ch)
+        self.assertTrue(any("手动标记" in r for r in ch["reasons"]), ch["reasons"])
+        # 清除后恢复自动识别
+        chars.set_character_override(d, None)
+        self.assertIsNone(chars.get_character_override(d))
+        ch = chars.identify(["ModNoName"], d)
+        self.assertIsNone(ch["char_id"], ch)
+
+    def test_override_overrides_hash_identification(self):
+        # 手动标记优先于哈希：本应识别为 odette 的 Mod 标成 ningguang
+        d = _mkmod(self.base, "ModM", "[TextureOverrideOdetteBodyVertexLimitRaise]\nhash = 919d78ee\n")
+        self.assertEqual(chars.identify(["ModM"], d)["char_id"], "odette")
+        chars.set_character_override(d, "ningguang")
+        ch = chars.identify(["ModM"], d)
+        self.assertEqual(ch["char_id"], "ningguang", ch)
+
+    def test_override_preserves_other_state(self):
+        import json
+
+        d = _mkmod(self.base, "ModS", "[TextureOverrideA]\nhash = deadbeef\n")
+        sp = d / chars.STATE_FILE
+        sp.write_text('{"remaps": {"a.buf": ["Ningguang Base"]}, "extra": 1}', encoding="utf-8")
+        chars.set_character_override(d, "jean")
+        st = json.loads(sp.read_text(encoding="utf-8"))
+        self.assertEqual(st.get("char_override"), "jean")
+        self.assertEqual(st.get("remaps"), {"a.buf": ["Ningguang Base"]})
+        self.assertEqual(st.get("extra"), 1)
+        chars.set_character_override(d, None)
+        st = json.loads(sp.read_text(encoding="utf-8"))
+        self.assertNotIn("char_override", st)
+        self.assertEqual(st.get("remaps"), {"a.buf": ["Ningguang Base"]})
+
+    def test_override_used_in_scan_duplicates(self):
+        # 哈希识别出同角色 + 另一份无证据 Mod 手动标记为同角色 → 成组
+        _mkmod(self.mods, "ModHashNing", "[TextureOverrideNingguangVertexLimitRaise]\nhash = 4c2f9a0a\n")
+        _mkmod(self.mods, "ModTwo", "[TextureOverrideB]\nhash = bbbbbbbb\n")
+        info = chars.scan_duplicates(self.mods)
+        self.assertEqual([g for g in info["groups"] if g["reason_kind"] == "character"], [])
+        chars.set_character_override(self.mods / "ModTwo", "ningguang")
+        info = chars.scan_duplicates(self.mods)
+        groups = [g for g in info["groups"] if g["reason_kind"] == "character"]
+        self.assertEqual(len(groups), 1, info["groups"])
+        self.assertEqual({m["name"] for m in groups[0]["members"]}, {"ModHashNing", "ModTwo"})
+
+    def test_new_classic_and_new_chars_in_dictionary(self):
+        cases = [("Eula", "eula"), ("Kazuha", "kazuha"), ("Diona", "diona"), ("Rosaria", "rosaria"),
+                 ("Xinyan", "xinyan"), ("Yanfei", "yanfei"), ("Yaoyao", "yaoyao"), ("Mika", "mika"),
+                 ("Aloy", "aloy"), ("Sethos", "sethos"), ("Ineffa", "ineffa"), ("Lauma", "lauma"),
+                 ("Nefer", "nefer"), ("Varka", "varka"), ("Nicole", "nicole"), ("Alice", "alice"),
+                 ("瓦蕾莎", "varesa")]
+        for folder, cid in cases:
+            d = _mkmod(self.base, folder, "[TextureOverrideA]\nhash = deadbeef\n")
+            ch = chars.identify([folder], d)
+            self.assertEqual(ch["char_id"], cid, f"{folder}: {ch}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

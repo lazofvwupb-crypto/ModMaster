@@ -34,7 +34,7 @@ from modmaster import chars, config, effective, gimipatch, keybinds, pipeline, s
 from modmaster.models import ImportResult
 
 APP_TITLE = "ModMaster · 原神 Mod 智能修复大师"
-VERSION = "1.1.10"
+VERSION = "1.1.11"
 
 # ---- 配色 ----
 BG = "#0d1117"
@@ -424,6 +424,7 @@ class ModMasterApp:
             ("📂 打开目录", self.on_dup_open, "ghost"),
             ("🗑 删除所选", self.on_dup_delete, "danger"),
             ("⏸ 禁用 / 启用", self.on_dup_toggle, "secondary"),
+            ("🏷 标记角色", self.on_dup_mark, "secondary"),
             ("⟳ 重新查重", self.on_refresh_dup, "secondary"),
             ("🔁 切换到此", self.on_dup_switch, "primary"),
         ]:
@@ -543,7 +544,7 @@ class ModMasterApp:
             ("③ 修复全部", "「一键扫描并修复全部」会依次处理已安装的所有 mod；每个 mod 修复前自动备份，可单独回滚。"),
             ("④ 进入游戏", "修复后切回游戏按 F10 重载；或用右上角「F10 重载」/「启动游戏」。个别仍异常的旧模型可回滚后按报告排查。"),
             ("⑤ 报告与回滚 / 删除", "每次修复/导入都会生成 Markdown 报告（reports 目录）和专属备份（backups 目录），可一键还原；不用的 Mod 在列表选中后点「🗑 删除」（或按 Delete 键）移入 Mods\\_backups\\deleted_<名字>_<时间>\\，文件保留可手动恢复。"),
-            ("⑥ 角色查重与生效检测", "「🧬 角色查重」列出同角色 / 同模型重复的 Mod，冲突组会标 ⚠，可选中想用的那份点「🔁 切换到此」一键切换（旧 Mod 只禁用不删除，可随时切回），也可禁用或删除多余的那份（删除只是移入 Mods\\_backups，可恢复）；「✅ 生效检测」读取游戏日志 d3d11_log.txt，告诉你每个 Mod 是否真的被加载生效、还是需要重启验证。"),
+            ("⑥ 角色查重与生效检测", "「🧬 角色查重」列出同角色 / 同模型重复的 Mod，冲突组会标 ⚠，可选中想用的那份点「🔁 切换到此」一键切换（旧 Mod 只禁用不删除，可随时切回），也可禁用或删除多余的那份（删除只是移入 Mods\\_backups，可恢复）；「✅ 生效检测」读取游戏日志 d3d11_log.txt，告诉你每个 Mod 是否真的被加载生效、还是需要重启验证。识别不准时可选中 Mod 点「🏷 标记角色」手动指定角色（写入 .modmaster_state.json，不改 Mod 文件）。"),
             ("⑦ 多版本包（一个文件夹多个版本）", "同一个 Mod 的多个版本（如「ImmersiveTartaglia (v1) / (v2) / (v3) / (v4 - manual)」）导入时会自动合并为一个文件夹，各版本放进子文件夹，只启用其中一个（默认优先启用带 manual / 手动 的版本），不会同时启用导致游戏内撕裂；选中它点「🔀 切换版本」可随时换一版（只停用其它版本，不删除文件；弹窗里每个版本下方会列出它的游戏内按键）；如果该版本本身支持游戏内按键切换形态，启用它后进游戏按键即可。"),
             ("⑧ 游戏内按键说明", "支持在游戏里按键切换形态 / 样式的 Mod，选中它后点「⌨ 按键说明」，可以看到切换按键和每个按键的功能（比如「→ / ← 切换形态：Tartaglia → …」「5 切换 Shader 常亮」「Q 触发爆发」）；详情区也会直接列出当前启用版本的按键。"),
         ]
@@ -1227,6 +1228,100 @@ class ModMasterApp:
         name = self._dup_selected()
         if name:
             self._toggle_mod(name)
+
+    def on_dup_mark(self) -> None:
+        """手动标记 / 修正某个 Mod 的角色（写入 .modmaster_state.json 的 char_override）。"""
+        name = self._dup_selected()
+        if not name or self.busy:
+            return
+        m = self.mods_by_name.get(name)
+        if not m:
+            self.refresh_mods()
+            return
+        try:
+            cur = chars.get_character_override(m["path"])
+        except Exception:
+            cur = None
+        try:
+            res = chars.identify([name], root=m["path"])
+        except Exception:
+            res = {}
+        auto_label = res.get("label") or "未识别角色"
+        auto_conf = {"high": "高", "medium": "中", "low": "低", "none": "—"}.get(res.get("confidence", ""), "—")
+        dlg = tk.Toplevel(self.root)
+        dlg.title("标记角色")
+        dlg.configure(bg=BG)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        w, h = 600, 440
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        dlg.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+        dlg.resizable(False, False)
+        tk.Label(dlg, text="🏷  标记这个 Mod 的角色", bg=BG, fg=TEXT,
+                 font=(FONT, 14, "bold")).pack(pady=(16, 4))
+        tk.Label(dlg, text=f"Mod：{name}", bg=BG, fg=TEXT, font=self.f_body).pack(anchor="w", padx=30)
+        cur_txt = "当前：自动识别（未手动标记）"
+        if cur:
+            cch = next((c for c in chars.CHARACTERS if c["id"] == cur), None)
+            cur_txt = f"当前：手动标记为「{cch['cn']} {cch['en']}」" if cch else f"当前：手动标记为 {cur}"
+        tk.Label(dlg, text=f"自动识别结果：{auto_label}（置信度 {auto_conf}）\n{cur_txt}",
+                 bg=BG, fg=MUTED, font=self.f_small, justify="left",
+                 wraplength=w - 60).pack(anchor="w", padx=30, pady=(6, 3))
+        tk.Label(dlg,
+                 text="识别不准时在这里手动指定角色：标记后「角色查重」与「生效检测」都按这个角色计算，\n"
+                      "写入 Mod 目录的 .modmaster_state.json（char_override），不改 Mod 文件本身；\n"
+                      "以后想恢复自动识别，选「（清除手动标记）」保存即可。",
+                 bg=BG, fg=MUTED, font=self.f_small, justify="left",
+                 wraplength=w - 60).pack(anchor="w", padx=30, pady=(2, 10))
+        opts = [f"{c['cn']}  {c['en']}" for c in sorted(chars.CHARACTERS, key=lambda c: c["cn"])]
+        clear_txt = "（清除手动标记）"
+        cur_opt = clear_txt
+        if cur:
+            cch = next((c for c in chars.CHARACTERS if c["id"] == cur), None)
+            if cch:
+                cur_opt = f"{cch['cn']}  {cch['en']}"
+        var = tk.StringVar(value=cur_opt)
+        row = tk.Frame(dlg, bg=BG)
+        row.pack(fill="x", padx=30)
+        tk.Label(row, text="角色：", bg=BG, fg=TEXT, font=self.f_body).pack(side="left")
+        ttk.Combobox(row, textvariable=var, values=[clear_txt] + opts, state="readonly",
+                     width=34, style="MM.TCombobox").pack(side="left", padx=(6, 0), fill="x", expand=True)
+        result: dict = {"v": None}
+
+        def choose(val):
+            result["v"] = val
+            dlg.destroy()
+
+        def do_save():
+            choose(var.get())
+
+        box2 = tk.Frame(dlg, bg=BG)
+        box2.pack(fill="x", padx=30, pady=(14, 12))
+        self._btn(box2, "✅ 保存标记", do_save, kind="primary", pady=9, track=False).pack(fill="x", pady=2)
+        self._btn(box2, "取消", lambda: choose(None), kind="ghost", pady=7, track=False).pack(fill="x", pady=2)
+        dlg.protocol("WM_DELETE_WINDOW", lambda: choose(None))
+        self.root.wait_window(dlg)
+        chosen = result["v"]
+        if chosen is None:
+            return
+        cid = None
+        label = chosen
+        if chosen and not chosen.startswith("（"):
+            cch = next((c for c in chars.CHARACTERS if f"{c['cn']}  {c['en']}" == chosen), None)
+            cid = cch["id"] if cch else None
+            label = f"{cch['cn']} {cch['en']}" if cch else chosen
+        try:
+            chars.set_character_override(m["path"], cid)
+        except Exception as exc:
+            messagebox.showwarning("提示", f"保存失败：{exc}", parent=self.root)
+            return
+        if cid:
+            self._log(f"标记角色：{name} → {label}（已写入 .modmaster_state.json）")
+            self.status_lbl.configure(text=f"已将「{name}」标记为 {label}"[:90])
+        else:
+            self._log(f"已清除角色标记：{name}（恢复自动识别）")
+            self.status_lbl.configure(text=f"已清除「{name}」的角色标记"[:90])
+        self.refresh_health()
 
     def on_dup_switch(self) -> None:
         """把同角色里选中的 Mod 切成当前启用：启用它并禁用同组其它启用项（不删除任何文件）。"""
@@ -2133,7 +2228,7 @@ class ModMasterApp:
                      "· 多个 mod 抢同一个角色：列表里同角色启用多份时会标「⚠同角色」，可到「🧬 角色查重」页签一键禁用或删除多余的那份（一个角色只保留一份）；导入同角色 Mod 时也会弹窗让你选择：禁用旧版并导入新版（不删除，可随时切回）/ 删除旧版 / 暂不导入 / 仍然导入。\n\n"),
             ("info", "五、角色查重与生效检测\n"),
             ("body", "· 角色查重（🧬 页签）：按文件夹名 + INI/文件名内容识别每个 Mod 属于哪个角色 / 模型，列出同角色或同模型的多份 Mod；\n"
-                     "  · 识别规则（v1.1.10）：隐藏文件（如 `.nahidamd`、`.modmaster_state.json`）不计入证据；文本里只出现 1 处角色名不算识别；同角色分组只在双方都是高置信度（文件夹名命中或内容 ≥3 处）时成立；已内置 6.x–7.x 新角色（杜林 Durin、奥黛塔 Odette、薇斯纳 Vesna、菲林斯 Flins、爱诺 Aino、赫丽娅 Helia、莉奈娅 Linnea 等）；\n"
+                     "  · 识别规则（v1.1.11）：手动标记（`.modmaster_state.json` 的 `char_override`，点「🏷 标记角色」设置）优先；其次是**模型哈希指纹**（内置角色哈希库，老哈希先经 GIFix 映射链推到 7.2，命中即高置信度）；再是文件夹名 / 内容别名；隐藏文件（如 `.nahidamd`、`.modmaster_state.json`）不计入证据；文本里只出现 1 处角色名不算识别；同角色分组只在双方都是高置信度（文件夹名 / 哈希命中，或内容 ≥3 处）时成立；词典已补齐经典角色与 6.x–7.x 新角色（优菈、枫原万叶、迪奥娜、罗莎莉亚、辛焱、烟绯、瑶瑶、米卡、埃洛伊、赛索斯、瓦蕾莎、伊涅芙、菈乌玛、法尔伽、尼可、爱丽丝、奈芙尔、杜林 Durin、奥黛塔 Odette、薇斯纳 Vesna、菲林斯 Flins、爱诺 Aino、赫丽娅 Helia、莉奈娅 Linnea 等）；\n"
                      "  · 冲突组（同时启用 ≥2 份）= 会互相覆盖，建议只留一份：选中想用的那份点「🔁 切换到此」即可一键切换（启用它、禁用同组其它启用项，不删除文件，可随时切回）；也可点「⏸ 禁用 / 启用」或「🗑 删除所选」；\n"
                      "  · 删除不会丢文件：整个 Mod 移到 Mods\\_backups\\deleted_<名字>_<时间>\\，想恢复手动移回即可；「⏸ 禁用」更轻——只给活动 INI 加 DISABLED 前缀，Mod 文件和设置都在，随时可重新启用切回；\n"
                      "  · 合规组（只有 1 份启用，其余已禁用）= 无需处理。\n"

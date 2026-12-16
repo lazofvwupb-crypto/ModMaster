@@ -1,14 +1,19 @@
 """角色识别 + 同角色/同模型查重（贯彻「一个角色只留一个 Mod」原则）。
 
 识别思路（不依赖任何外部数据，纯本地）：
-1. 文件夹名 / 压缩包名：角色中英文名、常见别称直接匹配（精确 +7，包含 +4）；
-2. Mod 内容：活动 INI 文本、INI 文件名与 include 引用、全部文件/目录相对名
+1. 手动标记：Mod 根目录 ``.modmaster_state.json`` 的 ``char_override``（用户标记后直接采用）；
+2. 文件夹名 / 压缩包名：角色中英文名、常见别称直接匹配（精确 +7，包含 +4）；
+3. 模型 hash：活动 INI 里的 ``hash = XXXXXXXX`` 命中内置角色哈希库
+   （vendor/orfix/knowledge/character_database.json，老哈希先经 GIFix 映射链推到 7.2）
+   → +9、高置信度（与文件名/文本里有没有角色名无关）；
+4. Mod 内容：活动 INI 文本、INI 文件名与 include 引用、全部文件/目录相对名
    （camelCase 拆分、去分隔符小写后做别名子串计数，上限 +6）。
 
 查重：识别出的角色相同（仅双方都是高置信度时成立），或活动 INI 中的模型 hash 高度重合 → 判定为重复。
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from pathlib import Path
@@ -113,10 +118,21 @@ CHARACTERS: list[dict] = [
     _c("citlali", "茜特菈莉", "Citlali", "シトラリ", "시틀라리"),
     _c("lanyan", "蓝砚", "Lan Yan", "藍硯", "ラン・ヤン", "난옌"),
     _c("mizuki", "梦见月瑞希", "Yumemizuki Mizuki", "夢見月瑞希", "瑞希", "ミズキ", "미즈키"),
-    _c("varesa", "瓦雷莎", "Varesa", "ヴァレサ", "바레사"),
+    _c("varesa", "瓦蕾莎", "Varesa", "瓦雷莎", "ヴァレサ", "바레사"),
     _c("iansan", "伊安珊", "Iansan", "イアンサン", "이안산"),
     _c("escoffier", "爱可菲", "Escoffier", "愛可菲", "エスコフィエ", "에스코피에"),
     _c("skirk", "丝柯克", "Skirk", "絲柯克", "スカーク", "스커크"),
+    # 补齐的经典角色（v1.1.11）
+    _c("eula", "优菈", "Eula", "優菈", "エウルア", "유라"),
+    _c("kazuha", "枫原万叶", "Kaedehara Kazuha", "楓原萬葉", "万叶", "萬葉", "Kazuha", "カズハ", "카에데하라 카즈하", "카즈하"),
+    _c("diona", "迪奥娜", "Diona", "迪奧娜", "ディオナ", "디오나"),
+    _c("rosaria", "罗莎莉亚", "Rosaria", "羅莎莉亞", "ロサリア", "로자리아"),
+    _c("xinyan", "辛焱", "Xinyan", "シンエン", "신염"),
+    _c("yanfei", "烟绯", "Yanfei", "煙緋", "エンヒ", "연비"),
+    _c("yaoyao", "瑶瑶", "Yaoyao", "瑤瑤", "Yao Yao", "ヨォーヨ", "요요"),
+    _c("mika", "米卡", "Mika", "ミカ", "미카"),
+    _c("aloy", "埃洛伊", "Aloy", "アーロイ", "에일로이"),
+    _c("sethos", "赛索斯", "Sethos", "賽索斯", "セトス", "세토스"),
     # 挪德卡莱 / 新版本角色（6.x–7.x）
     _c("odette", "奥黛塔", "Odette", "奧黛塔", "オデット", "오데트"),
     _c("vesna", "薇斯纳", "Vesna", "薇斯納", "ヴェスナ", "베스나"),
@@ -125,6 +141,11 @@ CHARACTERS: list[dict] = [
     _c("aino", "爱诺", "Aino", "愛諾", "アイノ", "아이노"),
     _c("helia", "赫丽娅", "Helia", "赫麗婭", "ヘリア", "헬리아"),
     _c("linnea", "莉奈娅", "Linnea", "莉奈婭", "リンネア", "리네아"),
+    _c("ineffa", "伊涅芙", "Ineffa", "イネファ", "이네파"),
+    _c("lauma", "菈乌玛", "Lauma", "菈烏瑪", "ラウマ", "라우마"),
+    _c("nefer", "奈芙尔", "Nefer", "奈芙爾", "ネフェル", "네페르"),
+    _c("varka", "法尔伽", "Varka", "ヴァルカ", "바르카"),
+    _c("nicole", "尼可", "Nicole", "ニコ", "니콜"),
     # 愚人众 / 其他常见 mod 角色名
     _c("rhinedottir", "莱茵多特", "Rhinedottir", "萊茵多特", "莱茵", "ラインドット", "라인도트"),
     _c("dottore", "多托雷", "Dottore", "博士", "Il Dottore", "ドットーレ", "도토레"),
@@ -135,7 +156,7 @@ CHARACTERS: list[dict] = [
     _c("pantalone", "潘塔罗涅", "Pantalone", "パンタローネ", "판탈로네"),
     _c("pierro", "皮耶罗", "Pierro", "ピエロ", "피에로"),
     _c("signora", "罗莎琳", "Signora", "女士", "ロザリン", "로자린"),
-    _c("alice", "艾莉丝", "Alice", "艾莉絲", "アリス", "앨리스"),
+    _c("alice", "艾莉丝", "Alice", "艾莉絲", "爱丽丝", "愛麗絲", "アリス", "앨리스"),
 ]
 
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -162,6 +183,8 @@ def _alias_list(ch: dict) -> list[tuple[str, str]]:
 
 for _ch in CHARACTERS:
     _ch["_aliases"] = _alias_list(_ch)
+
+_BY_ID: dict[str, dict] = {_ch["id"]: _ch for _ch in CHARACTERS}
 
 
 def _evidence(root: Path) -> str:
@@ -192,25 +215,184 @@ def _evidence(root: Path) -> str:
     return "\n".join(parts)
 
 
+# ---------------------------------------------------------------------------
+# 手动标记（.modmaster_state.json → char_override）
+# ---------------------------------------------------------------------------
+STATE_FILE = ".modmaster_state.json"
+
+
+def _state_path(root: Path) -> Path:
+    return Path(root) / STATE_FILE
+
+
+def get_character_override(root: Path | str | None) -> str | None:
+    """读取手动标记的角色（.modmaster_state.json → char_override）。"""
+    if root is None:
+        return None
+    try:
+        p = _state_path(Path(root))
+        if not p.is_file():
+            return None
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    cid = data.get("char_override") if isinstance(data, dict) else None
+    return cid if isinstance(cid, str) and cid in _BY_ID else None
+
+
+def set_character_override(root: Path | str, char_id: str | None) -> None:
+    """写入 / 清除手动标记的角色（char_id=None 表示清除，其他字段保留）。"""
+    r = Path(root)
+    p = _state_path(r)
+    state: dict = {}
+    try:
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                state = data
+    except (OSError, ValueError):
+        state = {}
+    if char_id and char_id in _BY_ID:
+        state["char_override"] = char_id
+    else:
+        state.pop("char_override", None)
+    if state:
+        p.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    else:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# 角色哈希指纹（内置 character_database.json → hash → 角色）
+# ---------------------------------------------------------------------------
+_HASH_MAPS: dict[str, dict[str, str]] | None = None
+_HASH_INDEX: dict[str, set[str]] | None = None
+_HASH_VERSION_ORDER = ("4.1", "4.3", "4.4-4.7", "5.4", "7.2")
+_CHAR_DB_PATH = (Path(__file__).resolve().parent.parent / "vendor" / "orfix" / "knowledge"
+                 / "character_database.json")
+
+
+def _match_pcd_char(raw: str) -> str | None:
+    """把角色数据库里的模型名（如 NingguangOrchid / MavuikaHair）映射到词典角色 id。"""
+    n = _norm(raw)
+    if not n:
+        return None
+    best: tuple[int, str] | None = None
+    for ch in CHARACTERS:
+        for _raw, a in ch["_aliases"]:
+            if len(a) < 3:
+                continue
+            if n == a:
+                return ch["id"]
+            if a in n and (best is None or len(a) > best[0]):
+                best = (len(a), ch["id"])
+    return best[1] if best else None
+
+
+def _hash_maps() -> dict[str, dict[str, str]]:
+    global _HASH_MAPS
+    if _HASH_MAPS is None:
+        try:
+            from . import hashfix
+            _HASH_MAPS = hashfix.load_maps().get("maps") or {}
+        except Exception:
+            _HASH_MAPS = {}
+    return _HASH_MAPS
+
+
+def _chain_hash(h: str) -> str:
+    """把老版本哈希沿 GIFix 映射链推到 7.2 新哈希（推不动原样返回）。"""
+    maps = _hash_maps()
+    for _ in range(4):
+        for ver in _HASH_VERSION_ORDER:
+            m = maps.get(ver) or {}
+            if h in m:
+                h = m[h]
+                break
+        else:
+            return h
+    return h
+
+
+def hash_character_index() -> dict[str, set[str]]:
+    """模型 hash → 角色 id 集合（来自内置 character_database.json，7.2 哈希）。"""
+    global _HASH_INDEX
+    if _HASH_INDEX is not None:
+        return _HASH_INDEX
+    idx: dict[str, set[str]] = {}
+    try:
+        db = json.loads(_CHAR_DB_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        db = {}
+    for ent in db.get("entries") or []:
+        try:
+            h, cat, name = ent[0], ent[1], ent[2]
+        except (IndexError, TypeError):
+            continue
+        if cat == "PlayerCharacterData":
+            raw = name.split("/")[2] if name.count("/") >= 3 else name
+        elif cat == "Characters":
+            raw = name
+        else:
+            continue
+        cid = _match_pcd_char(raw)
+        if cid:
+            idx.setdefault(str(h).lower(), set()).add(cid)
+    _HASH_INDEX = idx
+    return idx
+
+
+_HASH_WEIGHT = 9
+
+
 def identify(names: Iterable[str] | str, root: Path | str | None = None) -> dict:
     """识别一个 Mod 对应的角色。
+
+    证据来源（权重从高到低）：
+    1. 手动标记（.modmaster_state.json 的 char_override）→ 直接采用；
+    2. 文件夹名 / 压缩包名：角色中英文名、常见别称（精确 +7，包含 +4）；
+    3. 模型 hash：命中内置角色哈希库（老哈希先经 GIFix 映射到 7.2）→ +9、高置信度；
+    4. 内容：活动 INI 文本与全部文件/目录相对名做别名子串计数（上限 +6）。
 
     返回：char_id / name / en / label / score / confidence / reasons / candidates
     """
     if isinstance(names, (str, Path)):
         names = [names]
     names = [str(n) for n in names if n]
+    root_path = Path(root) if root is not None else None
+    override = get_character_override(root_path) if root_path is not None else None
+    if override:
+        ch = _BY_ID.get(override)
+        if ch is not None:
+            return {
+                "char_id": ch["id"], "name": ch["cn"], "en": ch["en"],
+                "label": f"{ch['cn']} {ch['en']}".strip(), "score": 99,
+                "confidence": "high", "reasons": [f"手动标记：{ch['cn']}"],
+                "candidates": [],
+            }
     folder_norm = _norm(" ".join(names))
     text_norm = ""
-    if root is not None:
-        r = Path(root)
-        if r.is_dir():
-            try:
-                text_norm = _norm(_evidence(r))
-            except OSError:
-                text_norm = ""
+    hash_hits: dict[str, set[str]] = {}
+    if root_path is not None and root_path.is_dir():
+        try:
+            text_norm = _norm(_evidence(root_path))
+        except OSError:
+            text_norm = ""
+        try:
+            idx = hash_character_index()
+            for h in active_hashes(root_path):
+                for cand in (h, _chain_hash(h)):
+                    cids = idx.get(cand)
+                    if cids and len(cids) == 1:
+                        hash_hits.setdefault(next(iter(cids)), set()).add(h)
+                        break
+        except Exception:
+            hash_hits = {}
     cands: list[dict] = []
-    for idx, ch in enumerate(CHARACTERS):
+    for idx_, ch in enumerate(CHARACTERS):
         f_score = 0
         f_aliases: list[str] = []
         for raw, a in ch["_aliases"]:
@@ -237,10 +419,14 @@ def identify(names: Iterable[str] | str, root: Path | str | None = None) -> dict
                     c_hits += n
                     c_aliases.append(raw)
         c_score = min(c_hits, 6)
-        total = f_score + c_score
+        h_hits = len(hash_hits.get(ch["id"], ()))
+        h_score = _HASH_WEIGHT if h_hits else 0
+        total = f_score + c_score + h_score
         if total <= 0:
             continue
         reasons: list[str] = []
+        if h_hits:
+            reasons.append(f"哈希匹配（{h_hits} 个模型 hash）")
         if f_aliases:
             reasons.append("名称匹配：" + "、".join(f_aliases[:3]))
         if c_aliases:
@@ -248,14 +434,14 @@ def identify(names: Iterable[str] | str, root: Path | str | None = None) -> dict
         cands.append({
             "char_id": ch["id"], "name": ch["cn"], "en": ch["en"], "label": f"{ch['cn']} {ch['en']}".strip(),
             "score": total, "folder_score": f_score, "content_hits": c_hits,
-            "reasons": reasons, "_idx": idx,
+            "hash_hits": h_hits, "reasons": reasons, "_idx": idx_,
         })
     if not cands:
         return {"char_id": None, "name": "未识别角色", "en": "", "label": "未识别角色", "score": 0,
                 "confidence": "none", "reasons": [], "candidates": []}
-    cands.sort(key=lambda x: (-x["score"], -x["folder_score"], x["_idx"]))
+    cands.sort(key=lambda x: (-x["score"], -x["folder_score"], -x["hash_hits"], x["_idx"]))
     top = cands[0]
-    if top["folder_score"] > 0 or top["content_hits"] >= 3:
+    if top["folder_score"] > 0 or top["hash_hits"] > 0 or top["content_hits"] >= 3:
         conf = "high"
     elif top["content_hits"] >= 2:
         conf = "medium"
