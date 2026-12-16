@@ -342,5 +342,42 @@ class TestPipelineMultiIni(unittest.TestCase):
         self.assertEqual(len(scanner.iter_active_inis(mod)), 2)
 
 
+class TestWriteReportNaming(unittest.TestCase):
+    """报告命名回归：mod 名里带点（如 'Xianyun ChenyuVale v1.2'）不能让报告名塌名/死循环。
+
+    旧实现用 ``base.with_suffix(".md")``：名字里的 ".2_<ts>" 会被当成后缀整段替换，
+    报告名塌成 "... v1.md"；一旦该文件已存在，while 条件恒为真 → 一键修复 CPU 打满卡死。
+    """
+
+    def setUp(self):
+        self.base = _make_env("reportname")
+
+    def tearDown(self):
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def _raw(self) -> dict:
+        return {"mod_root": str(config.MODS_DIR / "My Char v1.2"), "applied": [], "actions": [],
+                "errors": [], "warnings": []}
+
+    def test_dotted_name_does_not_collide_with_truncated_name(self):
+        # 预置旧实现会产生的「塌名」文件：若仍用 with_suffix，新报告会撞上它
+        stale = config.REPORT_DIR / "修复_My Char v1.md"
+        stale.write_text("stale", encoding="utf-8")
+        md, js = pipeline.write_report("修复", "My Char v1.2", self._raw())
+        md_p, js_p = Path(md), Path(js)
+        self.assertTrue(md_p.exists())
+        self.assertTrue(js_p.exists())
+        self.assertNotEqual(md_p.name, stale.name)          # 没有塌名
+        self.assertIn("v1.2_", md_p.name)                    # 版本号与时间戳都还在
+        self.assertIn("v1.2_", js_p.name)
+        self.assertEqual(stale.read_text(encoding="utf-8"), "stale")   # 旧文件没被覆盖
+
+    def test_repeated_writes_get_unique_names(self):
+        first, _ = pipeline.write_report("修复", "My Char v1.2", self._raw())
+        second, _ = pipeline.write_report("修复", "My Char v1.2", self._raw())
+        self.assertNotEqual(first, second)
+        self.assertTrue(Path(first).exists() and Path(second).exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

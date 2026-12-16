@@ -21,7 +21,7 @@ INI 可视化编辑、删除不用的 Mod（移入回收站可恢复）、角色
 
 ## 一、下载与安装
 
-1. **获取代码**：`git clone https://github.com/lazofvwupb-crypto/ModMaster.git`，或在 [Releases](https://github.com/lazofvwupb-crypto/ModMaster/releases) 下载最新的 `ModMaster-v1.1.11.zip` 解压（旧版本在 Releases 历史里）。
+1. **获取代码**：`git clone https://github.com/lazofvwupb-crypto/ModMaster.git`，或在 [Releases](https://github.com/lazofvwupb-crypto/ModMaster/releases) 下载最新的 `ModMaster-v1.1.12.zip` 解压（旧版本在 Releases 历史里）。
 2. **环境**：Windows 10/11 + Python 3.11（自带 tkinter）。默认游戏路径按 `D:\GenshinPS\...` 约定，可在 `modmaster/config.py` 或环境变量中修改（见下方 FAQ）。
 3. **可选依赖**：`pip install -r requirements.txt`（`tkinterdnd2` 启用拖拽；`psutil` 作进程检测兜底）。不装也能运行，拖拽不可用时用按钮选择文件。
 4. **启动**：双击 `启动Mod大师.bat`，或命令行 `pythonw app.py`。
@@ -177,6 +177,7 @@ $py = 'python'   # 或你本机的 Python 3.11 解释器
 - **多 mod 抢同一角色**：主列表会标「⚠同角色」，到「🧬 角色查重」页签选中想用的那份点「🔁 切换到此」即可一键切换（旧 Mod 只禁用不删除、文件都保留，可随时切回），也可禁用或删除多余的那份；导入同角色 Mod 时也会弹窗让你选择 禁用旧版并导入新版 / 删除旧版 / 暂不导入 / 仍然导入。
 - **多版本包被同时启用（撕裂/错乱）**：同一个 Mod 的 v1 / v2 / v3 / v4 等版本覆盖相同模型哈希，同时启用会重复绘制、互相覆盖，游戏内就是撕裂或错位——只启用一个版本即可。新版导入多版本包时会自动合并为一个文件夹并只启用默认版本（优先 manual）；已经分开成多个文件夹的，选中后逐个「⏸ 禁用」只留一个，或先合并再「🔀 切换版本」。
 - **不知道游戏里按什么键切换形态**：选中该 Mod 点「⌨ 按键说明」（或看右侧详情区的「⌨ 游戏内按键」），会列出每个按键和功能；按键只对该角色生效，带「仅当」条件的需在对应状态（如该角色出战、潜水 / 陆地）才生效；按键切换即时生效，不需要按 F10；没有 `[Key...]` 节的自变形态 Mod（如靠技能自动切换的版本）不显示按键。
+- **「一键修复」卡住不动（CPU 100%、进度停住）**：v1.1.12 修复——报告文件名原先用 `with_suffix(".md")`，Mod 名带点（如 `Xianyun ChenyuVale v1.2`、`Mod 1.0`）时 `.2_<时间戳>` 被当后缀替换，报告名塌成 `修复_Xianyun ChenyuVale v1.md`；若这个塌名文件已存在（上一次同样的 Mod 就会留下），重名计数循环判定名永远不变 → 死循环卡死。升级到 v1.1.12 后重跑「一键扫描并修复全部」即可；`reports\` 里已有的塌名旧报告可以直接删掉，不影响新报告。
 - **ORFix**：对没有历史备份记录的 mod 可能只给出少量修复项，这是引擎行为，不是失败。
 - 路径可用环境变量覆盖：`MODMASTER_MODS_DIR`、`MODMASTER_GAME_DIR`、`MODMASTER_GIMI_DIR`、`MODMASTER_FPS_DIR`、`MODMASTER_LAUNCH_SCRIPT`。
 
@@ -184,6 +185,7 @@ $py = 'python'   # 或你本机的 Python 3.11 解释器
 
 ## 九、版本
 
+- v1.1.12（2026-12-17）：**修复「一键修复」卡死（CPU 100%、进度不再前进）**——报告文件名由 `base.with_suffix(".md")` 生成，而 Mod 名里带点（如 `Xianyun ChenyuVale v1.2`）时 `.2_<时间戳>` 被当成文件后缀整段替换，报告名塌成 `修复_Xianyun ChenyuVale v1.md`；一旦这个塌名文件已存在，重名计数循环 `while base.with_suffix(".md").exists()` 的判定文件名永远不变 → 死循环把 CPU 打满、一键修复停在该 Mod 不动（前一次修复留下的正是这个塌名文件，所以第二次必然卡住）。现改为按整串加 `.md` / `.json` 并保留原文点号，另加 999 次兜底；已有塌名旧报告不影响新报告（不再被覆盖）。新增 2 项 `test_pipeline` 回归测试（180 项全过）。
 - v1.1.11（2026-12-17）：**角色识别/查重准确率大幅提升**——新增①**手动标记**（「🧬 角色查重」页选中 Mod 点「🏷 标记角色」→ 下拉选角色 → 写入 `.modmaster_state.json` 的 `char_override`，优先于自动识别，可清除恢复；「生效检测」也按此标记角色）；②**模型哈希指纹**（内置 `character_database.json` 角色哈希库 495 条/82 角色 + GIFix 旧哈希映射链，老 Mod 哈希也能命中，命中即高置信度）；③**词典补齐**（优菈 / 枫原万叶 / 迪奥娜 / 罗莎莉亚 / 辛焱 / 烟绯 / 瑶瑶 / 米卡 / 埃洛伊 / 赛索斯 / 瓦蕾莎 / 伊涅芙 / 菈乌玛 / 法尔伽 / 尼可 / 爱丽丝 / 奈芙尔等 30+ 别名）。新增 10 项 `test_chars` 测试（178 项全过）。
 - v1.1.10（2026-12-17）：**修复角色识别 / 查重误判（不同角色被当成同一个人）**——角色证据收集此前把隐藏标记文件 `.nahidamd`（分享站写入，多个无关 Mod 都有）算进证据，其中的 `nahid` 片段命中「纳西妲」，导致爱诺 / 赫丽娅 / 莉奈娅 / 两个杜林等 5 个无关 Mod 被并进「纳西妲」重复组并报冲突；现隐藏文件 / 隐藏目录不计入证据、1 处弱提及不指定角色（`low`）、同角色分组只在双方都是高置信度（名称命中或内容 ≥3 处）时成立，另补上 6.x–7.x 新角色（杜林 Durin / 奥黛塔 Odette / 薇斯纳 Vesna / 菲林斯 Flins / 爱诺 Aino / 赫丽娅 Helia / 莉奈娅 Linnea）与 `yae` 别名；新增 11 项 `test_chars` 测试（168 项全过）。
 - v1.1.9（2026-12-16）：**修复大 Mod 缺件 / 向中心放射状撕裂（GIMI 旧加载器顶点上限 8.8MB）**——GIMI 自带 3DMigoto 1.3.16 只认旧的 `VertexLimitRaise`，蒙皮缓冲上限 8.8MB = 220,000 顶点 × 40 字节；XXMI v1.8+ 生成的 Mod 用 `override_vertex_count` 声明顶点数（如 Odette 298,161 顶点、需 11.9MB），旧 DLL 不认 → 顶点号 ≥ 220,000 的头饰 / 裙摆 / 飘带 / 鞋整块消失、跨上限的三角形被拉到原点 →「向中心放射状撕裂」。新增 `gimipatch.py`：扫描时检测超 220,000 顶点的 Mod 并警告（`GIMI-VTX-LIMIT`）；修复时自动把 `GIMI\d3d11.dll` 的 VertexLimitRaise 常量 8,800,000 → 15,200,000（380,000 顶点，先备份 `d3d11.dll.bak-orig-8800000`，`GIMI-VTX-PATCH`）；「更多工具 → 🩹 顶点上限扩容」可查看状态 / 手动扩容 / 恢复原版；已用此修复 Odette Lolita Mod；新增 15 项 `test_gimipatch` 测试（156 项全过）。

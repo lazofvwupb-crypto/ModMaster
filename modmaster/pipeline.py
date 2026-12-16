@@ -359,11 +359,17 @@ def write_report(kind: str, name: str, raw: dict, extra_lines: list[str] | None 
     ts = _now()
     base = config.REPORT_DIR / f"{kind}_{_safe_name(name)}_{ts}"
     n = 1
-    while base.with_suffix(".md").exists():
+    # 注意：不要用 Path.with_suffix —— mod 名里带点（如 "Xianyun ChenyuVale v1.2"）时
+    # with_suffix 会把 ".2_20261217_052152" 当成后缀整段替换，报告名塌成 "... v1.md"，
+    # 若该文件已存在则会无限循环（while 条件永远成立，CPU 打满、一键修复卡死）。
+    while Path(f"{base}.md").exists():
         n += 1
+        if n > 999:
+            base = config.REPORT_DIR / f"{kind}_{_safe_name(name)}_{ts}_{os.getpid()}"
+            break
         base = config.REPORT_DIR / f"{kind}_{_safe_name(name)}_{ts}_{n}"
-    md = base.with_suffix(".md")
-    js = base.with_suffix(".json")
+    md = Path(f"{base}.md")
+    js = Path(f"{base}.json")
 
     a = raw.get("applied", [])
     warns = [x for x in raw.get("actions", []) if x.get("severity") == "warn" and not x.get("applied")]
